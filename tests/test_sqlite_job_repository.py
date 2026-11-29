@@ -1,13 +1,18 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
+from pydantic import ValidationError
 
+from arkod.application.dispatcher import Dispatcher
 from arkod.application.ports import IdempotencyConflict, JobNotFound, StorageError
+from arkod.application.registry import Registry
 from arkod.domain.job import State
+from arkod.domain.tool import CompareTeams, PredictMatch
 from arkod.infrastructure.sqlite_job_repository import SQLiteJobRepository
 
 
@@ -16,7 +21,7 @@ def repository(tmp_path):
     migrations = tmp_path / "migrations"
     migrations.mkdir()
     source = (
-        __import__("pathlib").Path(__file__).parents[1]
+        Path(__file__).parents[1]
         / "migrations" / "0001_jobs_and_idempotency.sql"
     )
     (migrations / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
@@ -32,8 +37,94 @@ def create(repo, key="key-1234567890abc", params=None):
     )
 
 
+def make_dispatcher(repo):
+    registry = Registry()
+    registry.register(CompareTeams())
+    registry.register(PredictMatch())
+    return Dispatcher(repo, registry, Mock())
+
+
+def create_job(
+    dispatcher, *, match_id=123, operation=CompareTeams.name, owner_id="user-1",
+    correlation_id="req-1", **extra,
+):
+    return dispatcher.create(
+        operation, {"match_id": match_id, **extra}, owner_id=owner_id,
+        idempotency_key="key-1234567890abc", correlation_id=correlation_id,
+    )
+
+
+def test_create_replays_original_response_after_cancellation_and_reopen(tmp_path):
+    database = tmp_path / "jobs.sqlite"
+    with closing(SQLiteJobRepository(database)) as repo:
+        dispatcher = make_dispatcher(repo)
+        first = create_job(dispatcher)
+        dispatcher.cancel(first.id, owner_id="user-1")
+
+    with closing(SQLiteJobRepository(database)) as repo:
+        dispatcher = make_dispatcher(repo)
+        replay = create_job(dispatcher, correlation_id="req-retry")
+        assert (replay.id, replay.operation, replay.params, replay.state) == (
+            first.id, first.operation, first.params, first.state,
+        )
+        assert replay.result is None
+        assert replay.error_code is None
+        assert dispatcher.get(first.id, owner_id="user-1").state is State.CANCELLED
+        assert repo._connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
+
+
+def test_parallel_create_uses_one_job_across_database_connections(tmp_path):
+    database = tmp_path / "jobs.sqlite"
+    both_ready = Barrier(2)
+
+    def submit_create():
+        with closing(SQLiteJobRepository(database)) as repo:
+            dispatcher = make_dispatcher(repo)
+            both_ready.wait(timeout=5)
+            return create_job(dispatcher).id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [pool.submit(submit_create) for _ in range(2)]
+        job_ids = [request.result() for request in requests]
+
+    with closing(SQLiteJobRepository(database)) as repo:
+        assert job_ids[0] == job_ids[1]
+        assert repo.pending_ids() == [job_ids[0]]
+
+
+@pytest.mark.parametrize("change", [{"match_id": 456}, {"operation": PredictMatch.name}])
+def test_create_rejects_reused_key_with_changed_body(repository, change):
+    dispatcher = make_dispatcher(repository)
+    first = create_job(dispatcher)
+    with pytest.raises(IdempotencyConflict) as error:
+        create_job(dispatcher, **change)
+    assert error.value.code == "IDEMPOTENCY_KEY_REUSED"
+    assert create_job(dispatcher).id == first.id
+    assert repository.pending_ids() == [first.id]
+
+
+def test_job_access_and_idempotency_keys_are_scoped_to_owner(repository):
+    dispatcher = make_dispatcher(repository)
+    first = create_job(dispatcher)
+    second = create_job(dispatcher, owner_id="user-2")
+    assert first.id != second.id
+    with pytest.raises(JobNotFound):
+        dispatcher.get(first.id, owner_id="user-2")
+
+
+@pytest.mark.parametrize("extra", [{"status": "done"}, {"price": 0}])
+def test_create_rejects_job_state_and_price_in_request(repository, extra):
+    dispatcher = make_dispatcher(repository)
+    first = create_job(dispatcher)
+    with pytest.raises(ValidationError) as error:
+        create_job(dispatcher, **extra)
+    assert error.value.errors()[0]["type"] == "extra_forbidden"
+    assert dispatcher.get(first.id, owner_id="user-1").state is State.CREATED
+    assert repository.pending_ids() == [first.id]
+
+
 def test_job_and_key_survive_reopen(tmp_path):
-    migration = __import__("pathlib").Path(__file__).parents[1] / "migrations"
+    migration = Path(__file__).parents[1] / "migrations"
     db = tmp_path / "persistent.sqlite"
     repo = SQLiteJobRepository(db, migration)
     created = create(repo)
@@ -79,7 +170,7 @@ def test_transaction_rolls_back_on_exception(repository):
 
 
 def test_migration_is_applied_once(tmp_path):
-    migration = __import__("pathlib").Path(__file__).parents[1] / "migrations"
+    migration = Path(__file__).parents[1] / "migrations"
     db = tmp_path / "migration.sqlite"
     repo = SQLiteJobRepository(db, migration)
     repo.migrate()
