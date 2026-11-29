@@ -23,3 +23,8 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = ["arkod"]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+]
