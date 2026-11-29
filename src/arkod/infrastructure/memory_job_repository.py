@@ -27,7 +27,7 @@ class MemoryJobRepository:
 
     def __init__(self):
         self._records: dict[int, JobRecord] = {}
-        self._keys: dict[tuple[str, str], int] = {}
+        self._keys: dict[tuple[str, str], JobRecord] = {}
         self._lock = RLock()
 
     def create_or_get(
@@ -37,7 +37,7 @@ class MemoryJobRepository:
         with self._lock:
             key = owner_id, idempotency_key
             if key in self._keys:
-                record = self._records[self._keys[key]]
+                record = self._keys[key]
                 if (record.job.operation, record.job.params) != (operation, params):
                     raise IdempotencyConflict("Ключ уже использован с другими параметрами")
             else:
@@ -46,7 +46,7 @@ class MemoryJobRepository:
                     Job(job_id, operation, deepcopy(params)), owner_id, correlation_id,
                 )
                 self._records[job_id] = record
-                self._keys[key] = job_id
+                self._keys[key] = record
             return _copy_record(record)
 
     def get(self, job_id: int) -> JobRecord:

@@ -84,9 +84,9 @@ class Dispatcher:
         idempotency_key: str,
         correlation_id: str,
     ) -> Job:
-        """Проверяет параметры и сохраняет created; расчёт здесь не запускается."""
+        """Создаёт Job или возвращает исходный снимок успешного создания."""
         tool = self._tool(operation)
-        validated = tool.params_model.model_validate(params)
+        validated = tool.params_model.model_validate(params, extra="forbid")
         if not owner_id or not idempotency_key:
             raise ValueError("Требуются владелец и ключ идемпотентности")
         return self._repository.create_or_get(

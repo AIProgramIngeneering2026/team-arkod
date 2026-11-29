@@ -179,16 +179,25 @@ class SQLiteJobRepository:
         try:
             with self._write_transaction():
                 existing = self._connection.execute(
-                    "SELECT j.*, k.operation AS key_operation, "
-                    "k.params_json AS key_params FROM idempotency_keys k "
+                    "SELECT k.job_id, k.operation, k.params_json, j.correlation_id "
+                    "FROM idempotency_keys k "
                     "JOIN jobs j ON j.id=k.job_id "
                     "WHERE k.owner_id=? AND k.key=?",
                     (owner_id, idempotency_key),
                 ).fetchone()
                 if existing:
-                    if (existing["key_operation"], existing["key_params"]) != (operation, params_json):
+                    if (existing["operation"], existing["params_json"]) != (
+                        operation, params_json,
+                    ):
                         raise IdempotencyConflict("Ключ уже использован с другими параметрами")
-                    return self._record(existing)
+                    return JobRecord(
+                        job=Job(
+                            existing["job_id"], existing["operation"],
+                            json.loads(existing["params_json"]),
+                        ),
+                        owner_id=owner_id,
+                        correlation_id=existing["correlation_id"],
+                    )
                 cursor = self._connection.execute(
                     "INSERT INTO jobs(owner_id,correlation_id,operation,params_json,status) "
                     "VALUES(?,?,?,?,?)",

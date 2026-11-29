@@ -22,7 +22,7 @@ from arkod.application.ports import (
     StorageError,
 )
 from arkod.domain.job import State
-from arkod.domain.tools.models import ToolError, ToolResult
+from arkod.domain.tool.models import ToolError, ToolResult
 from arkod.infrastructure.memory_job_repository import MemoryJobRepository
 
 
@@ -264,7 +264,8 @@ def test_idempotency_owner_scope_conflict_and_new_key(env):
     third = create(dispatcher, key="request-00000002")
     assert len({first.id, second.id, third.id}) == 3
     dispatcher.execute(first.id)
-    assert create(dispatcher).state == State.DONE
+    assert create(dispatcher).state == State.CREATED
+    assert dispatcher.get(first.id, owner_id="user-a").state == State.DONE
     assert repository.pending_ids() == [second.id, third.id]
 
 
