@@ -8,7 +8,7 @@ from arkod.application.ports import SnapshotError
 from arkod.domain.tool import Match, MatchParams, MatchSnapshot, PlayedMatch, ToolContext
 from arkod.domain.tool import Team as DomainTeam
 
-MatchStatus = Literal[
+type MatchStatus = Literal[
     "SCHEDULED", "TIMED", "IN_PLAY", "PAUSED",
     "FINISHED", "POSTPONED", "SUSPENDED", "CANCELLED",
 ]
