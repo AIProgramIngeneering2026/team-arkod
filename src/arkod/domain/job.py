@@ -8,6 +8,7 @@ running -> created (перезапуск сервера: Tool пропал, Disp
 """
 import threading
 from enum import Enum
+from datetime import UTC, datetime
 
 
 class State(str, Enum):
@@ -56,6 +57,11 @@ class InvalidTransition(JobError):
 class Job:
     def __init__(self, job_id: int, operation: str, params: dict | None = None):
         self.id = job_id
+        self.public_id = None
+        self.created_at = None
+        self.updated_at = None
+        self.started_at = None
+        self.finished_at = None
         self.operation = operation
         self.params = params or {}
         self.state = State.CREATED
@@ -86,6 +92,11 @@ class Job:
                 self.result = result
             if error is not None:
                 self.error_code, self.error_message = error
+            self.updated_at = datetime.now(UTC)
+            if target == State.RUNNING and self.started_at is None:
+                self.started_at = self.updated_at
+            if target in TERMINAL:
+                self.finished_at = self.updated_at
             self.state = target
 
     def start(self):
