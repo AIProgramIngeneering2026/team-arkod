@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
+from time import monotonic, sleep
 from typing import Any, Iterator
 
 from arkod.application.ports import (
@@ -18,6 +18,9 @@ from arkod.application.ports import (
 )
 from arkod.domain.job import Job, State
 from arkod.domain.tool.models import ToolError, ToolResult
+
+
+_BUSY_TIMEOUT_SECONDS = 30
 
 
 def _json(value: Any) -> str:
@@ -69,55 +72,79 @@ class SQLiteJobRepository:
         if self.database_path != ":memory:":
             Path(self.database_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
+        connection = None
         try:
-            self._connection = sqlite3.connect(
-                self.database_path, timeout=30, isolation_level=None,
+            connection = sqlite3.connect(
+                self.database_path, timeout=_BUSY_TIMEOUT_SECONDS, autocommit=True,
                 check_same_thread=False,
             )
-            self._connection.row_factory = sqlite3.Row
-            self._connection.execute("PRAGMA foreign_keys = ON")
+            self._connection = connection
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
             if self.database_path != ":memory:":
-                self._connection.execute("PRAGMA journal_mode = WAL")
+                self._enable_wal()
             self.migrate()
         except sqlite3.Error as exc:
+            if connection is not None:
+                connection.close()
             raise StorageError("Не удалось открыть SQLite-хранилище") from exc
+        except StorageError:
+            self._connection.close()
+            raise
+
+    def _enable_wal(self) -> None:
+        deadline = monotonic() + _BUSY_TIMEOUT_SECONDS
+        while True:
+            try:
+                self._connection.execute("PRAGMA journal_mode = WAL").fetchone()
+                return
+            except sqlite3.OperationalError as exc:
+                # Changing journal mode can return SQLITE_BUSY without waiting.
+                remaining = deadline - monotonic()
+                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or remaining <= 0:
+                    raise
+                sleep(min(0.05, remaining))
 
     def close(self) -> None:
         with self._lock:
             self._connection.close()
 
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._connection.execute("COMMIT")
+            except BaseException:
+                if self._connection.in_transaction:
+                    self._connection.execute("ROLLBACK")
+                raise
+
     def migrate(self) -> None:
         """Apply each numbered SQL migration exactly once."""
         try:
-            with self._lock:
-                self._connection.execute("BEGIN IMMEDIATE")
+            with self._write_transaction():
                 self._connection.execute(
                     "CREATE TABLE IF NOT EXISTS schema_migrations "
-                    "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL " 
+                    "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL "
                     "DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))"
                 )
-                applied = {row[0] for row in self._connection.execute(
-                    "SELECT version FROM schema_migrations"
-                )}
-                files = sorted(self.migrations_dir.glob("[0-9][0-9][0-9][0-9]_*.sql"))
-                for path in files:
-                    version = int(path.name.split("_", 1)[0])
-                    if version in applied:
+            files = sorted(self.migrations_dir.glob("[0-9][0-9][0-9][0-9]_*.sql"))
+            for path in files:
+                version = int(path.name.split("_", 1)[0])
+                with self._write_transaction():
+                    applied = self._connection.execute(
+                        "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
+                    ).fetchone()
+                    if applied is not None:
                         continue
-                    # executescript owns its transaction: migration DDL and its
-                    # version marker are committed together.
-                    script = path.read_text(encoding="utf-8")
-                    self._connection.commit()
-                    self._connection.executescript(
-                        "BEGIN IMMEDIATE;\n" + script +
-                        f"\nINSERT INTO schema_migrations(version) VALUES ({version});\nCOMMIT;"
+                    # With autocommit=True, executescript keeps the explicit transaction open.
+                    self._connection.executescript(path.read_text(encoding="utf-8"))
+                    self._connection.execute(
+                        "INSERT INTO schema_migrations(version) VALUES (?)", (version,)
                     )
-                self._connection.commit()
         except (sqlite3.Error, OSError, ValueError) as exc:
-            try:
-                self._connection.rollback()
-            except sqlite3.Error:
-                pass
             raise StorageError("Не удалось применить миграции SQLite") from exc
 
     def _record(self, row: sqlite3.Row) -> JobRecord:
@@ -150,8 +177,7 @@ class SQLiteJobRepository:
                       correlation_id: str) -> JobRecord:
         params_json = _json(params)
         try:
-            with self._lock:
-                self._connection.execute("BEGIN IMMEDIATE")
+            with self._write_transaction():
                 existing = self._connection.execute(
                     "SELECT j.*, k.operation AS key_operation, "
                     "k.params_json AS key_params FROM idempotency_keys k "
@@ -162,9 +188,7 @@ class SQLiteJobRepository:
                 if existing:
                     if (existing["key_operation"], existing["key_params"]) != (operation, params_json):
                         raise IdempotencyConflict("Ключ уже использован с другими параметрами")
-                    record = self._record(existing)
-                    self._connection.commit()
-                    return record
+                    return self._record(existing)
                 cursor = self._connection.execute(
                     "INSERT INTO jobs(owner_id,correlation_id,operation,params_json,status) "
                     "VALUES(?,?,?,?,?)",
@@ -176,14 +200,8 @@ class SQLiteJobRepository:
                     "VALUES(?,?,?,?,?)",
                     (owner_id, idempotency_key, job_id, operation, params_json),
                 )
-                record = self._select(job_id)
-                self._connection.commit()
-                return record
-        except IdempotencyConflict:
-            self._connection.rollback()
-            raise
+                return self._select(job_id)
         except sqlite3.Error as exc:
-            self._connection.rollback()
             raise StorageError("Не удалось создать Job в SQLite") from exc
 
     def get(self, job_id: int) -> JobRecord:
@@ -216,22 +234,11 @@ class SQLiteJobRepository:
     @contextmanager
     def transaction(self, job_id: int) -> Iterator[JobRecord]:
         try:
-            with self._lock:
-                self._connection.execute("BEGIN IMMEDIATE")
+            with self._write_transaction():
                 record = self._select(job_id)
-                try:
-                    yield record
-                    self._save(record)
-                    self._connection.commit()
-                except BaseException:
-                    self._connection.rollback()
-                    raise
-        except JobNotFound:
-            raise
-        except StorageError:
-            raise
+                yield record
+                self._save(record)
         except sqlite3.Error as exc:
-            self._connection.rollback()
             raise StorageError("Не удалось сохранить изменения Job") from exc
 
     def pending_ids(self) -> list[int]:
