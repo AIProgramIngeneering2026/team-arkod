@@ -1,10 +1,21 @@
+
 import itertools
 
 import pytest
 
 from arkod.domain.job import TERMINAL, TRANSITIONS, InvalidTransition, Job, State
 
-ALL_COMMANDS = ["start", "wait_quota", "resume", "finish", "fail", "expire_quota", "cancel", "recover"]
+
+ALL_COMMANDS = [
+    "start",
+    "wait_quota",
+    "resume",
+    "finish",
+    "fail",
+    "expire_quota",
+    "cancel",
+    "recover",
+]
 
 
 def call(job, cmd):
@@ -16,42 +27,51 @@ def call(job, cmd):
 
 
 def make(*cmds):
-    j = Job(1, "compare")
-    for c in cmds:
-        call(j, c)
-    return j
+    job = Job(1, "compare")
+    for command in cmds:
+        call(job, command)
+    return job
 
 
-# --- обычный путь ---
+# --- Обычный жизненный цикл ---
 
-def test_happy_path():
-    j = make("start", "finish")
-    assert j.state == State.DONE and j.result == {"ok": 1} and j.active_tools == 0
+def test_job_start_and_finish_successfully():
+    job = make("start", "finish")
 
-
-def test_quota_path():
-    j = make("start", "wait_quota")
-    assert j.state == State.WAITING_QUOTA and j.active_tools == 0
-    j.resume()
-    j.finish("r")
-    assert j.state == State.DONE
+    assert job.state == State.DONE
+    assert job.result == {"ok": 1}
+    assert job.active_tools == 0
 
 
-def test_failed_path():
-    j = make("start")
-    j.fail("INTERNAL_ERROR", "boom")
-    assert j.state == State.FAILED and (j.error_code, j.error_message) == ("INTERNAL_ERROR", "boom")
+def test_job_resume_after_quota_wait_successfully():
+    job = make("start", "wait_quota")
+
+    assert job.state == State.WAITING_QUOTA
+    assert job.active_tools == 0
+
+    job.resume()
+    job.finish("r")
+
+    assert job.state == State.DONE
 
 
-def test_quota_expired():
-    j = make("start", "wait_quota", "expire_quota")
-    assert j.state == State.FAILED and "лимит" in j.error_message
+def test_job_fail_from_running_sets_failed_state():
+    job = make("start")
+    job.fail("INTERNAL_ERROR", "boom")
+
+    assert job.state == State.FAILED
+    assert (job.error_code, job.error_message) == ("INTERNAL_ERROR", "boom")
 
 
-# --- все недопустимые пары отклоняются, состояние не меняется ---
+def test_job_quota_expiration_sets_failed_state():
+    job = make("start", "wait_quota", "expire_quota")
 
-# Ожидаемые переходы заданы здесь, по диаграмме из docs/requirements.md, а не берутся из
-# TRANSITIONS реализации. Иначе лишний переход в Job не заметил бы ни один тест.
+    assert job.state == State.FAILED
+    assert "лимит" in job.error_message
+
+
+# --- Проверка таблицы переходов ---
+
 EXPECTED = {
     ("start", State.CREATED): State.RUNNING,
     ("wait_quota", State.RUNNING): State.WAITING_QUOTA,
@@ -65,150 +85,311 @@ EXPECTED = {
     ("recover", State.RUNNING): State.CREATED,
 }
 
-INVALID = [(c, s) for c in ALL_COMMANDS for s in State
-           if (c, s) not in EXPECTED and c != "recover"]
+INVALID = [
+    (command, state)
+    for command in ALL_COMMANDS
+    for state in State
+    if (command, state) not in EXPECTED and command != "recover"
+]
 
 PATH_TO = {
-    State.CREATED: [], State.RUNNING: ["start"], State.WAITING_QUOTA: ["start", "wait_quota"],
-    State.DONE: ["start", "finish"], State.FAILED: ["start", "fail"], State.CANCELLED: ["cancel"],
+    State.CREATED: [],
+    State.RUNNING: ["start"],
+    State.WAITING_QUOTA: ["start", "wait_quota"],
+    State.DONE: ["start", "finish"],
+    State.FAILED: ["start", "fail"],
+    State.CANCELLED: ["cancel"],
 }
 
 
-@pytest.mark.parametrize("cmd,state", sorted(EXPECTED, key=lambda k: (k[0], k[1].value)))
-def test_allowed_transition_works(cmd, state):
-    j = make(*PATH_TO[state])
-    call(j, cmd)
-    assert j.state == EXPECTED[(cmd, state)]
+@pytest.mark.parametrize(
+    "cmd,state",
+    sorted(EXPECTED, key=lambda item: (item[0], item[1].value)),
+)
+def test_job_allowed_transition_changes_state(cmd, state):
+    job = make(*PATH_TO[state])
+
+    call(job, cmd)
+
+    assert job.state == EXPECTED[(cmd, state)]
 
 
-def test_transition_table_matches_diagram():
+def test_job_transition_table_matches_requirements_diagram():
     assert dict(TRANSITIONS) == EXPECTED
 
 
 @pytest.mark.parametrize("cmd,state", INVALID)
-def test_invalid_transition_rejected(cmd, state):
-    j = make(*PATH_TO[state])
-    before = (j.state, j.result, j.error_code, j.active_tools)
+def test_job_invalid_transition_preserves_state(cmd, state):
+    job = make(*PATH_TO[state])
+    before = (job.state, job.result, job.error_code, job.active_tools)
+
     with pytest.raises(InvalidTransition):
-        call(j, cmd)
-    assert (j.state, j.result, j.error_code, j.active_tools) == before
+        call(job, cmd)
+
+    assert (job.state, job.result, job.error_code, job.active_tools) == before
 
 
-# --- злодейства ---
+# --- Проверка повторного запуска и количества активных Tool ---
 
-@pytest.mark.parametrize("chain", [["start", "start"], ["start", "resume"], ["start", "wait_quota", "resume", "resume"]])
-def test_z1_double_work(chain):
-    j = Job(1, "x")
-    for c in chain[:-1]:
-        call(j, c)
+@pytest.mark.parametrize(
+    "chain",
+    [
+        ["start", "start"],
+        ["start", "resume"],
+        ["start", "wait_quota", "resume", "resume"],
+    ],
+)
+def test_job_rejects_repeated_start_or_resume_commands(chain):
+    job = Job(1, "x")
+
+    for command in chain[:-1]:
+        call(job, command)
+
     with pytest.raises(InvalidTransition):
-        call(j, chain[-1])
-    assert j.active_tools <= 1
+        call(job, chain[-1])
+
+    assert job.active_tools <= 1
 
 
-def test_z1_cancel_does_not_allow_second_tool():
-    j = make("start", "cancel")
+def test_job_cancelled_running_task_rejects_new_tool_start():
+    job = make("start", "cancel")
+
     with pytest.raises(InvalidTransition):
-        j.start()
+        job.start()
+
     with pytest.raises(InvalidTransition):
-        j.resume()
-    assert j.active_tools == 1  # старый Tool ещё работает, нового нет
+        job.resume()
+
+    assert job.active_tools == 1
 
 
-def test_z2_restart_not_stuck_in_running():
-    j = make("start")
-    j.recover()
-    assert j.state == State.CREATED and j.active_tools == 0
+# --- Проверка восстановления Job ---
+
+def test_job_recovery_allows_task_to_restart():
+    job = make("start")
+
+    job.recover()
+
+    assert job.state == State.CREATED
+    assert job.active_tools == 0
+
     with pytest.raises(InvalidTransition):
-        j.finish("late")  # ответа от пропавшего Tool быть не должно, а если придёт — отказ
-    j.start()  # Dispatcher выполняет Job заново
-    assert j.state == State.RUNNING and j.active_tools == 1
+        job.finish("late")
+
+    job.start()
+
+    assert job.state == State.RUNNING
+    assert job.active_tools == 1
 
 
-def test_start_recover_start():
-    j = Job(1, "x")
-    j.start()
-    assert j.state == State.RUNNING
-    j.recover()
-    assert j.state == State.CREATED and j.active_tools == 0
-    j.start()  # задачу можно запустить второй раз
-    assert j.state == State.RUNNING and j.active_tools == 1
+def test_job_start_recover_start_restores_running_state():
+    job = Job(1, "x")
+
+    job.start()
+    assert job.state == State.RUNNING
+
+    job.recover()
+    assert job.state == State.CREATED
+    assert job.active_tools == 0
+
+    job.start()
+
+    assert job.state == State.RUNNING
+    assert job.active_tools == 1
 
 
-def test_z2_recover_ignored_outside_running():
-    for chain in ([], ["start", "wait_quota"], ["start", "finish"], ["start", "fail"], ["cancel"]):
-        j = make(*chain)
-        before = j.state
-        j.recover()
-        assert j.state == before
+def test_job_recover_outside_running_state_does_not_change_state():
+    for chain in (
+        [],
+        ["start", "wait_quota"],
+        ["start", "finish"],
+        ["start", "fail"],
+        ["cancel"],
+    ):
+        job = make(*chain)
+        before = job.state
+
+        job.recover()
+
+        assert job.state == before
 
 
-def test_is_cancelled_flag():
-    j = make("start")
-    assert not j.is_cancelled
-    j.cancel()
-    assert j.is_cancelled
+# --- Проверка отмены ---
+
+def test_job_cancel_sets_is_cancelled_flag():
+    job = make("start")
+
+    assert not job.is_cancelled
+
+    job.cancel()
+
+    assert job.is_cancelled
 
 
-@pytest.mark.parametrize("chain", [["start", "cancel"], ["cancel"], ["start", "wait_quota", "cancel"]])
-@pytest.mark.parametrize("late", ["finish", "fail", "resume", "start", "expire_quota"])
-def test_z3_cancelled_never_done(chain, late):
-    j = make(*chain)
+@pytest.mark.parametrize(
+    "chain",
+    [
+        ["start", "cancel"],
+        ["cancel"],
+        ["start", "wait_quota", "cancel"],
+    ],
+)
+@pytest.mark.parametrize(
+    "late",
+    ["finish", "fail", "resume", "start", "expire_quota"],
+)
+def test_job_cancelled_state_rejects_late_commands(chain, late):
+    job = make(*chain)
+
     with pytest.raises(InvalidTransition):
-        call(j, late)
-    assert j.state == State.CANCELLED and j.result is None
+        call(job, late)
+
+    assert job.state == State.CANCELLED
+    assert job.result is None
 
 
-def test_z4_failed_never_done():
-    j = make("start", "fail")
+# --- Проверка конечных состояний ---
+
+def test_job_failed_state_rejects_finish_command():
+    job = make("start", "fail")
+
     with pytest.raises(InvalidTransition):
-        j.finish("x")
-    assert j.state == State.FAILED and j.result is None
+        job.finish("x")
+
+    assert job.state == State.FAILED
+    assert job.result is None
 
 
 @pytest.mark.parametrize("cmd", ["finish", "fail"])
-def test_z5_no_done_without_running(cmd):
-    j = Job(1, "x")
+def test_job_created_state_rejects_completion_commands(cmd):
+    job = Job(1, "x")
+
     with pytest.raises(InvalidTransition):
-        call(j, cmd)
-    assert j.state == State.CREATED
+        call(job, cmd)
+
+    assert job.state == State.CREATED
 
 
-def test_z5_not_from_waiting_quota():
-    j = make("start", "wait_quota")
+def test_job_waiting_quota_state_rejects_finish_command():
+    job = make("start", "wait_quota")
+
     with pytest.raises(InvalidTransition):
-        j.finish("x")
+        job.finish("x")
 
 
-@pytest.mark.parametrize("cmd", ["start", "resume", "wait_quota", "cancel"])
-def test_z6_done_is_final(cmd):
-    j = make("start", "finish")
+@pytest.mark.parametrize(
+    "cmd",
+    ["start", "resume", "wait_quota", "cancel"],
+)
+def test_job_done_state_rejects_further_commands(cmd):
+    job = make("start", "finish")
+
     with pytest.raises(InvalidTransition):
-        call(j, cmd)
-    assert j.state == State.DONE
+        call(job, cmd)
+
+    assert job.state == State.DONE
 
 
-# --- «атакующий»: перебор всех цепочек команд до глубины 6 ---
+# --- Перебор последовательностей команд и проверка инвариантов ---
 
-def test_bruteforce_invariants():
+def test_job_all_command_sequences_preserve_lifecycle_invariants():
     for chain in itertools.product(ALL_COMMANDS, repeat=6):
-        j = Job(1, "x")
+        job = Job(1, "x")
         was_running = False
         final = None
-        for c in chain:
+
+        for command in chain:
             try:
-                call(j, c)
+                call(job, command)
             except InvalidTransition:
                 pass
-            was_running |= j.state == State.RUNNING
-            assert j.active_tools <= 1                          # З1
+
+            was_running |= job.state == State.RUNNING
+
+            # З1: одновременно активен не более чем один Tool
+            assert job.active_tools <= 1
+
+            # З3, З4, З6: конечное состояние нельзя изменить
             if final is not None:
-                assert j.state == final                         # З3, З4, З6
-            if j.state in TERMINAL:
-                final = j.state
-            if j.state == State.DONE:
-                assert was_running                              # З5
-            if j.state == State.RUNNING:
-                assert j.active_tools == 1                      # З2: «работа» без Tool невозможна
+                assert job.state == final
+
+            if job.state in TERMINAL:
+                final = job.state
+
+            # З5: Job не может завершиться без запуска
+            if job.state == State.DONE:
+                assert was_running
+
+            # З2: состояние RUNNING предполагает активный Tool
+            if job.state == State.RUNNING:
+                assert job.active_tools == 1
+
         if final == State.DONE:
-            assert j.result is not None
+            assert job.result is not None
+
+
+# --- Проверка временных меток жизненного цикла ---
+
+@pytest.mark.parametrize(
+    ("commands", "expected_state", "is_terminal"),
+    [
+        ([], State.CREATED, False),
+        (["start"], State.RUNNING, False),
+        (["start", "wait_quota"], State.WAITING_QUOTA, False),
+        (["start", "finish"], State.DONE, True),
+        (["start", "fail"], State.FAILED, True),
+        (["cancel"], State.CANCELLED, True),
+    ],
+    ids=[
+        "created",
+        "running",
+        "waiting-quota",
+        "done",
+        "failed",
+        "cancelled-before-start",
+    ],
+)
+def test_job_lifecycle_timestamps_match_state(
+    commands,
+    expected_state,
+    is_terminal,
+):
+    # Arrange
+    job = Job(1, "compare_teams")
+
+    # Act
+    for command in commands:
+        if command == "finish":
+            job.finish({"matches": 10})
+        elif command == "fail":
+            job.fail("INTERNAL_ERROR", "Unexpected error")
+        else:
+            getattr(job, command)()
+
+    # Assert
+    assert job.state == expected_state
+
+    if commands:
+        assert job.updated_at is not None
+        assert job.updated_at.tzinfo is not None
+    else:
+        assert job.updated_at is None
+
+    if "start" in commands:
+        assert job.started_at is not None
+        assert job.started_at.tzinfo is not None
+    else:
+        assert job.started_at is None
+
+    if is_terminal:
+        assert job.finished_at is not None
+        assert job.finished_at.tzinfo is not None
+
+        # updated_at и finished_at устанавливаются одновременно
+        assert job.updated_at == job.finished_at
+    else:
+        assert job.finished_at is None
+
+    # Job не может завершиться раньше, чем началась работа
+    if job.started_at is not None and job.finished_at is not None:
+        assert job.started_at <= job.finished_at
