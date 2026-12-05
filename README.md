@@ -35,5 +35,18 @@
 Требуется Python 3.14 и uv. Установка зависимостей: `uv sync --locked`.
 Запуск тестов: `uv run pytest -q`. Сборка пакета: `uv build --wheel`.
 
+### Покрытие кода
+
+Из корня проекта запустите весь набор тестов с Coverage.py и выведите отчёт:
+
+```sh
+uv run --locked coverage run -m pytest -q
+uv run --locked coverage report
+```
+
+Coverage.py измеряет покрытие строк и ветвей в `src/arkod`. В отчёте столбец
+`Missing` показывает пропущенные строки и переходы. CI проверяет минимум
+80% по проекту и 90% отдельно для каждого из модулей `Job` и `Dispatcher`.
+
 Устройство Dispatcher, его зависимости и порядок подключения описаны в
 [docs/dispatcher.md](docs/dispatcher.md).

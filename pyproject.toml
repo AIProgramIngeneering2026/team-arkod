@@ -26,5 +26,14 @@ module-name = ["arkod"]
 
 [dependency-groups]
 dev = [
+    "coverage>=7.18.0",
     "httpx>=0.29.0",
 ]
+
+[tool.coverage.run]
+branch = true
+source = ["src/arkod"]
+
+[tool.coverage.report]
+precision = 2
+show_missing = true
