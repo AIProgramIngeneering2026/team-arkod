@@ -1,4 +1,6 @@
+
 import pytest
+
 from arkod.application.registry import Registry, UnknownOperationError
 
 
@@ -7,54 +9,73 @@ class FakeTool:
         self.name = name
 
 
-def test_duplicate_keeps_original_tool():
+def test_registry_duplicate_registration_preserves_original_tool():
+    # Arrange
     registry = Registry()
     first, second = FakeTool("t"), FakeTool("t")
     registry.register(first)
 
+    # Act / Assert
     with pytest.raises(ValueError):
         registry.register(second)
 
     assert registry.get("t") is first
 
 
-def test_unknown_operation_carries_name():
+def test_registry_unknown_operation_error_contains_operation_name():
+    # Arrange / Act / Assert
     with pytest.raises(UnknownOperationError) as exc:
         Registry().get("nope")
+
     assert exc.value.code == "unknown_operation"
     assert exc.value.operation == "nope"
 
 
-def test_empty_registry_rejects_everything():
+@pytest.mark.parametrize("name", ["", " ", "compare_teams"])
+def test_registry_empty_registry_rejects_operation_lookup(name):
+    # Arrange
     registry = Registry()
-    for name in ["", " ", "compare_teams"]:
-        with pytest.raises(UnknownOperationError):
-            registry.get(name)
+
+    # Act / Assert
+    with pytest.raises(UnknownOperationError):
+        registry.get(name)
 
 
-def test_lookup_is_case_sensitive():
+def test_registry_operation_lookup_is_case_sensitive():
+    # Arrange
     registry = Registry()
     registry.register(FakeTool("compare_teams"))
+
+    # Act / Assert
     with pytest.raises(UnknownOperationError):
         registry.get("Compare_Teams")
 
 
-def test_none_operation_is_unknown():
+def test_registry_none_operation_is_rejected_as_unknown():
+    # Arrange / Act / Assert
     with pytest.raises(UnknownOperationError):
         Registry().get(None)
 
 
-def test_registries_are_isolated():
-    a, b = Registry(), Registry()
-    a.register(FakeTool("t"))
+def test_registry_instances_keep_registered_tools_isolated():
+    # Arrange
+    first_registry, second_registry = Registry(), Registry()
+    first_registry.register(FakeTool("t"))
+
+    # Act / Assert
     with pytest.raises(UnknownOperationError):
-        b.get("t")
+        second_registry.get("t")
 
 
-def test_two_tools_registered_independently():
+def test_registry_multiple_tools_are_registered_and_retrieved_independently():
+    # Arrange
     registry = Registry()
-    t1, t2 = FakeTool("a"), FakeTool("b")
-    registry.register(t1)
-    registry.register(t2)
-    assert registry.get("a") is t1
-    assert registry.get("b") is t2
+    first_tool, second_tool = FakeTool("a"), FakeTool("b")
+
+    # Act
+    registry.register(first_tool)
+    registry.register(second_tool)
+
+    # Assert
+    assert registry.get("a") is first_tool
+    assert registry.get("b") is second_tool

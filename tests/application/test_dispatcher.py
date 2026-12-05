@@ -1,3 +1,4 @@
+
 """Проверки координации с репозиторием в памяти и заглушками зависимостей."""
 
 from concurrent.futures import ThreadPoolExecutor
@@ -142,7 +143,7 @@ def fail_writes(repository, state, *, failures=1, after_commit=False):
     return remaining
 
 
-def test_create_is_separate_from_execution_and_passes_contract(env):
+def test_dispatcher_create_does_not_execute_job_and_passes_contract(env):
     dispatcher, repository, tool, data, *_ = env
     transaction_open = False
     original_transaction = repository.transaction
@@ -188,7 +189,7 @@ def test_create_is_separate_from_execution_and_passes_contract(env):
 @pytest.mark.parametrize(
     "params", [{}, {"match_id": 0}, {"match_id": "1"}, {"match_id": 1, "extra": 1}]
 )
-def test_invalid_params_do_not_create_job(env, params):
+def test_dispatcher_invalid_params_do_not_create_job(params, env):
     dispatcher, repository, *_ = env
     with pytest.raises(ValidationError):
         dispatcher.create(
@@ -201,14 +202,14 @@ def test_invalid_params_do_not_create_job(env, params):
     assert repository.pending_ids() == []
 
 
-def test_unknown_operation_does_not_create_job(env):
+def test_dispatcher_unknown_operation_does_not_create_job(env):
     dispatcher, repository, *_ = env
     with pytest.raises(UnknownOperation):
         create(dispatcher, operation="unknown")
     assert repository.pending_ids() == []
 
 
-def test_dispatcher_uses_tool_returned_for_operation(env):
+def test_dispatcher_uses_tool_registered_for_operation(env):
     dispatcher, repository, tool, data, _, registry = env
     tool.name = "predict_match"
     registry.tools["predict_outcome"] = tool
@@ -219,7 +220,7 @@ def test_dispatcher_uses_tool_returned_for_operation(env):
     assert len(tool.calls) == 1
 
 
-def test_new_tool_requires_only_registration(env):
+def test_dispatcher_new_tool_works_after_registration(env):
     dispatcher, repository, _, data, _, registry = env
 
     class NewParams(BaseModel):
@@ -254,7 +255,7 @@ def test_new_tool_requires_only_registration(env):
     }
 
 
-def test_idempotency_owner_scope_conflict_and_new_key(env):
+def test_dispatcher_idempotency_is_scoped_by_owner_and_key(env):
     dispatcher, repository, *_ = env
     first = create(dispatcher)
     assert create(dispatcher).id == first.id
@@ -269,14 +270,14 @@ def test_idempotency_owner_scope_conflict_and_new_key(env):
     assert repository.pending_ids() == [second.id, third.id]
 
 
-def test_concurrent_creation_with_same_key(env):
+def test_dispatcher_concurrent_creation_with_same_key_creates_one_job(env):
     dispatcher, repository, *_ = env
     with ThreadPoolExecutor(max_workers=8) as pool:
         ids = list(pool.map(lambda _: create(dispatcher).id, range(24)))
     assert len(set(ids)) == len(repository.pending_ids()) == 1
 
 
-def test_reading_job_does_not_expose_mutable_storage(env):
+def test_dispatcher_job_and_result_reads_do_not_expose_mutable_storage(env):
     dispatcher, repository, *_ = env
     job = create(dispatcher)
     job.params["match_id"] = 999
@@ -290,7 +291,7 @@ def test_reading_job_does_not_expose_mutable_storage(env):
 
 
 @pytest.mark.parametrize("method", ["get", "get_result", "cancel"])
-def test_foreign_and_missing_jobs_are_not_found(env, method):
+def test_dispatcher_foreign_and_missing_jobs_raise_not_found(env, method):
     dispatcher, *_ = env
     job = create(dispatcher)
     for job_id, owner in ((job.id, "user-b"), (999, "user-a")):
@@ -299,7 +300,7 @@ def test_foreign_and_missing_jobs_are_not_found(env, method):
     assert dispatcher.get(job.id, owner_id="user-a").state == State.CREATED
 
 
-def test_result_availability_and_repeat_cancel(env):
+def test_dispatcher_result_availability_and_repeated_cancel_are_handled(env):
     dispatcher, *_ = env
     job = create(dispatcher)
     with pytest.raises(ResultNotReady):
@@ -315,7 +316,7 @@ def test_result_availability_and_repeat_cancel(env):
     "status,expected",
     [("ok", State.DONE), ("error", State.FAILED), ("cancelled", State.CANCELLED)],
 )
-def test_tool_results(env, status, expected):
+def test_dispatcher_tool_result_status_sets_expected_job_state(env, status, expected):
     dispatcher, repository, tool, *_ = env
     tool.action = lambda *args: ToolResult(
         status,
@@ -341,7 +342,7 @@ def test_tool_results(env, status, expected):
 
 
 @pytest.mark.parametrize("stage", ["snapshot", "tool"])
-def test_unhandled_errors_become_internal_error(env, stage):
+def test_dispatcher_unhandled_snapshot_or_tool_errors_become_internal_error(env, stage):
     dispatcher, repository, tool, data, *_ = env
     target = data if stage == "snapshot" else tool
     target.action = throw(RuntimeError("Секретные подробности не должны попасть в Job"))
@@ -362,7 +363,7 @@ def test_unhandled_errors_become_internal_error(env, stage):
         ToolResult("rate_limited", None, None, {}),
     ],
 )
-def test_invalid_tool_result_is_failed(env, result):
+def test_dispatcher_invalid_tool_result_sets_internal_error(env, result):
     dispatcher, repository, tool, *_ = env
     tool.action = lambda *args: result
     job = create(dispatcher)
@@ -373,7 +374,7 @@ def test_invalid_tool_result_is_failed(env, result):
 @pytest.mark.parametrize(
     "code", ["MATCH_NOT_FOUND", "SOURCE_UNAVAILABLE", "SOURCE_BAD_DATA"]
 )
-def test_snapshot_error_does_not_call_tool(env, code):
+def test_dispatcher_snapshot_error_does_not_call_tool(env, code):
     dispatcher, repository, tool, data, *_ = env
     data.action = throw(SnapshotError(code, "Данные недоступны"))
     job = create(dispatcher)
@@ -383,7 +384,7 @@ def test_snapshot_error_does_not_call_tool(env, code):
     assert not tool.calls
 
 
-def test_snapshot_error_raised_by_tool_is_internal_error(env):
+def test_dispatcher_snapshot_error_from_tool_becomes_internal_error(env):
     dispatcher, repository, tool, *_ = env
     tool.action = throw(
         SnapshotError("SOURCE_RATE_LIMITED", "Это исключение не от сервиса данных", 42)
@@ -394,7 +395,7 @@ def test_snapshot_error_raised_by_tool_is_internal_error(env):
 
 
 @pytest.mark.parametrize("delay,seconds", [(42, 42), (None, 60)])
-def test_quota_resume_not_early_and_keeps_same_job(env, delay, seconds):
+def test_dispatcher_quota_resume_waits_until_retry_time_and_keeps_job(env, delay, seconds):
     dispatcher, repository, tool, data, clock, _ = env
     job = create(dispatcher)
     data.action = throw(SnapshotError("SOURCE_RATE_LIMITED", "Квота", delay))
@@ -413,7 +414,7 @@ def test_quota_resume_not_early_and_keeps_same_job(env, delay, seconds):
     assert repository.get(job.id).job.id == job.id
 
 
-def test_waiting_quota_does_not_block_other_jobs(env):
+def test_dispatcher_waiting_quota_job_does_not_block_other_jobs(env):
     dispatcher, repository, tool, data, *_ = env
     first, second = (
         create(dispatcher),
@@ -432,7 +433,7 @@ def test_waiting_quota_does_not_block_other_jobs(env):
     assert len(tool.calls) == 1
 
 
-def test_cumulative_wait_limit_and_restart_preserve_schedule(env):
+def test_dispatcher_cumulative_quota_wait_limit_survives_restart(env):
     dispatcher, repository, tool, data, clock, registry = env
     job = create(dispatcher)
     data.action = throw(SnapshotError("SOURCE_RATE_LIMITED", "Квота", 42))
@@ -455,7 +456,7 @@ def test_cumulative_wait_limit_and_restart_preserve_schedule(env):
 
 
 @pytest.mark.parametrize("delay", [-1, float("inf"), float("nan")])
-def test_invalid_quota_delay_is_bad_data(env, delay):
+def test_dispatcher_invalid_quota_delay_is_treated_as_bad_data(env, delay):
     dispatcher, repository, _, data, *_ = env
     data.action = throw(SnapshotError("SOURCE_RATE_LIMITED", "Квота", delay))
     job = create(dispatcher)
@@ -463,7 +464,7 @@ def test_invalid_quota_delay_is_bad_data(env, delay):
     assert repository.get(job.id).job.error_code == "SOURCE_BAD_DATA"
 
 
-def test_cancel_during_snapshot_skips_tool(env):
+def test_dispatcher_cancellation_during_snapshot_skips_tool_execution(env):
     dispatcher, repository, tool, data, *_ = env
     job = create(dispatcher)
 
@@ -479,7 +480,7 @@ def test_cancel_during_snapshot_skips_tool(env):
 
 
 @pytest.mark.parametrize("late", ["result", "exception", "quota"])
-def test_cancel_during_execution_never_publishes_late_result(env, late):
+def test_dispatcher_cancellation_during_execution_discards_late_outcome(env, late):
     dispatcher, repository, tool, data, *_ = env
     job = create(dispatcher)
 
@@ -500,7 +501,7 @@ def test_cancel_during_execution_never_publishes_late_result(env, late):
     assert saved.state == State.CANCELLED and saved.result is None
 
 
-def test_cancel_while_waiting_quota_never_resumes(env):
+def test_dispatcher_cancelled_quota_job_is_not_resumed(env):
     dispatcher, repository, _, data, clock, _ = env
     data.action = throw(SnapshotError("SOURCE_RATE_LIMITED", "Квота", 60))
     job = create(dispatcher)
@@ -513,7 +514,7 @@ def test_cancel_while_waiting_quota_never_resumes(env):
 
 
 @pytest.mark.parametrize("resume", [False, True])
-def test_two_dispatchers_cannot_execute_one_job_simultaneously(env, resume):
+def test_dispatcher_two_instances_cannot_execute_same_job_simultaneously(env, resume):
     dispatcher, repository, tool, data, clock, registry = env
     other = Dispatcher(repository, registry, data, clock=clock)
     job = create(dispatcher)
@@ -544,7 +545,7 @@ def test_two_dispatchers_cannot_execute_one_job_simultaneously(env, resume):
     assert repository.get(job.id).job.result is None
 
 
-def test_recovery_fails_running_without_rerun(env):
+def test_dispatcher_recovery_fails_interrupted_running_job_without_rerun(env):
     dispatcher, repository, tool, *_ = env
     job = create(dispatcher)
     with repository.transaction(job.id) as record:
@@ -556,7 +557,7 @@ def test_recovery_fails_running_without_rerun(env):
     assert not dispatcher.execute(job.id) and not tool.calls
 
 
-def test_storage_failure_is_not_reported_as_tool_failure(env):
+def test_dispatcher_storage_failure_is_not_reported_as_tool_failure(env):
     dispatcher, repository, tool, data, *_ = env
     data.action = throw(StorageError("БД недоступна"))
     job = create(dispatcher)
@@ -572,7 +573,7 @@ def test_storage_failure_is_not_reported_as_tool_failure(env):
     assert dispatcher.run_once() == 0
 
 
-def test_failed_publication_does_not_persist_done_without_result(env):
+def test_dispatcher_failed_publication_does_not_save_done_without_result(env):
     dispatcher, repository, tool, data, *_ = env
     job = create(dispatcher)
     fail_writes(repository, State.DONE, failures=2)
@@ -594,7 +595,7 @@ def test_failed_publication_does_not_persist_done_without_result(env):
 @pytest.mark.parametrize(
     "status,state", [("error", State.FAILED), ("cancelled", State.CANCELLED)]
 )
-def test_failed_and_cancelled_tool_results_are_retried_without_execution(
+def test_dispatcher_failed_or_cancelled_tool_result_is_saved_without_reexecution(
     env, status, state
 ):
     dispatcher, repository, tool, data, *_ = env
@@ -620,7 +621,7 @@ def test_failed_and_cancelled_tool_results_are_retried_without_execution(
         ("quota", State.WAITING_QUOTA),
     ],
 )
-def test_cancel_discards_pending_transition(env, kind, state):
+def test_dispatcher_cancellation_discards_pending_state_transition(env, kind, state):
     dispatcher, repository, tool, data, *_ = env
     job = create(dispatcher)
     if kind == "error":
@@ -641,7 +642,7 @@ def test_cancel_discards_pending_transition(env, kind, state):
 
 
 @pytest.mark.parametrize("elapsed", [20, 120])
-def test_deferred_quota_preserves_original_schedule_and_deadline(env, elapsed):
+def test_dispatcher_deferred_quota_preserves_schedule_and_deadline(env, elapsed):
     dispatcher, repository, tool, data, clock, _ = env
     job = create(dispatcher)
     data.action = throw(SnapshotError("SOURCE_RATE_LIMITED", "Квота", 42))
@@ -668,7 +669,7 @@ def test_deferred_quota_preserves_original_schedule_and_deadline(env, elapsed):
     assert len(data.calls) == 2 and len(tool.calls) == 1
 
 
-def test_snapshot_failure_is_saved_after_storage_recovery(env):
+def test_dispatcher_snapshot_failure_is_saved_after_storage_recovery(env):
     dispatcher, repository, tool, data, *_ = env
     job = create(dispatcher)
     data.action = throw(SnapshotError("MATCH_NOT_FOUND", "Матч не найден"))
@@ -680,7 +681,7 @@ def test_snapshot_failure_is_saved_after_storage_recovery(env):
     assert len(data.calls) == 1 and not tool.calls
 
 
-def test_one_storage_failure_does_not_block_other_jobs(env):
+def test_dispatcher_storage_failure_for_one_job_does_not_block_other_jobs(env):
     dispatcher, repository, tool, data, *_ = env
     first = create(dispatcher)
     second = create(dispatcher, match_id=2, key="request-00000002")
@@ -700,7 +701,7 @@ def test_one_storage_failure_does_not_block_other_jobs(env):
 
 
 @pytest.mark.parametrize("resume", [False, True])
-def test_rolled_back_claim_can_be_taken_again_without_duplicate_calculation(
+def test_dispatcher_rolled_back_claim_can_be_retried_without_duplicate_calculation(
     env, resume
 ):
     dispatcher, repository, tool, data, clock, _ = env
@@ -723,7 +724,7 @@ def test_rolled_back_claim_can_be_taken_again_without_duplicate_calculation(
 
 
 @pytest.mark.parametrize("state", [State.RUNNING, State.DONE])
-def test_lost_commit_acknowledgement_does_not_repeat_tool(env, state):
+def test_dispatcher_lost_commit_acknowledgement_does_not_repeat_tool(env, state):
     dispatcher, repository, tool, data, *_ = env
     job = create(dispatcher)
     fail_writes(repository, state, after_commit=True)
@@ -739,7 +740,7 @@ def test_lost_commit_acknowledgement_does_not_repeat_tool(env, state):
     assert dispatcher.run_once() == 0
 
 
-def test_failed_claim_does_not_finalize_another_dispatchers_active_attempt(env):
+def test_dispatcher_failed_claim_does_not_finalize_another_active_attempt(env):
     dispatcher, repository, tool, data, clock, registry = env
     other = Dispatcher(repository, registry, data, clock=clock)
     job = create(dispatcher)
@@ -779,7 +780,7 @@ def test_failed_claim_does_not_finalize_another_dispatchers_active_attempt(env):
     assert len(tool.calls) == 1
 
 
-def test_background_loop_accepts_stop_event(env):
+def test_dispatcher_background_loop_stops_when_stop_event_is_set(env):
     dispatcher, repository, tool, *_ = env
     stop = Event()
     job = create(dispatcher)
