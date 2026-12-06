@@ -14,7 +14,7 @@ TEST_SECRET = "integration-test-secret-32-bytes-minimum"
 
 
 @pytest.fixture
-def api_client(tmp_path, monkeypatch, create_job_body):
+def match_cache(tmp_path, create_job_body):
     match = {
         "id": create_job_body["match_id"],
         "utc_date": "2026-12-05T15:00:00Z",
@@ -41,12 +41,21 @@ def api_client(tmp_path, monkeypatch, create_job_body):
         }),
         encoding="utf-8",
     )
+    return cache
 
+
+@pytest.fixture
+def api_app(tmp_path, monkeypatch, match_cache):
     # Lifespan приложения создаёт var/jobs.sqlite в рабочем каталоге.
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("ARKOD_MATCH_CACHE", str(cache))
+    monkeypatch.setenv("ARKOD_MATCH_CACHE", str(match_cache))
     monkeypatch.setenv("ARKOD_JWT_SECRET", TEST_SECRET)
-    with TestClient(app) as client:
+    return app
+
+
+@pytest.fixture
+def api_client(api_app):
+    with TestClient(api_app) as client:
         yield client
 
 
