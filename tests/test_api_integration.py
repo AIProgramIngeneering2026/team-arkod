@@ -2,19 +2,26 @@
 
 import sqlite3
 from contextlib import closing
+from threading import Event
 from time import monotonic, sleep
+
+import pytest
+from fastapi.testclient import TestClient
+
+from arkod.domain.job import State
+from arkod.domain.tool import CompareTeams
 
 
 MISSING_JOB_PATH = "/api/v1/jobs/00000000-0000-4000-8000-000000000001"
 
 
-def wait_for_completed_job(client, location, headers):
+def wait_for_completed_job(client, location, headers, *, expected_status="done"):
     deadline = monotonic() + 10
     while True:
         response = client.get(location, headers=headers)
         assert response.status_code == 200
         job = response.json()
-        if job["status"] == "done":
+        if job["status"] == expected_status:
             return job
         assert job["status"] in {"created", "running"}, job
         assert monotonic() < deadline, job
@@ -88,6 +95,62 @@ def test_job_full_lifecycle_through_http_api(
     }
 
 
+def test_completed_job_and_result_survive_app_restart(api_app, auth_headers, create_job_body):
+    with TestClient(api_app) as client:
+        created = client.post(
+            "/api/v1/jobs",
+            json=create_job_body,
+            headers={**auth_headers, "Idempotency-Key": "restart-result-key"},
+        )
+        assert created.status_code == 202
+        location = created.headers["location"]
+        completed_job = wait_for_completed_job(client, location, auth_headers)
+        result = client.get(f"{location}/result", headers=auth_headers)
+        assert result.status_code == 200
+        original_result = result.json()
+
+    with TestClient(api_app) as restarted_client:
+        job = restarted_client.get(location, headers=auth_headers)
+        assert job.status_code == 200
+        assert job.json() == completed_job
+        result = restarted_client.get(f"{location}/result", headers=auth_headers)
+        assert result.status_code == 200
+        assert result.json() == original_result
+
+
+@pytest.mark.parametrize(
+    "cache_contents,error_code",
+    [
+        pytest.param(None, "SOURCE_UNAVAILABLE", id="missing-file"),
+        pytest.param("{", "SOURCE_BAD_DATA", id="invalid-json"),
+    ],
+)
+def test_match_cache_failure_returns_503_and_fails_job(
+    api_client, auth_headers, create_job_body, match_cache, cache_contents, error_code
+):
+    if cache_contents is None:
+        match_cache.unlink()
+    else:
+        match_cache.write_text(cache_contents, encoding="utf-8")
+
+    matches = api_client.get("/api/v1/matches", headers=auth_headers)
+    assert_error_response(matches, 503, "SERVICE_UNAVAILABLE")
+
+    created = api_client.post(
+        "/api/v1/jobs",
+        json=create_job_body,
+        headers={**auth_headers, "Idempotency-Key": "bad-match-cache-key"},
+    )
+    assert created.status_code == 202
+    location = created.headers["location"]
+    failed_job = wait_for_completed_job(
+        api_client, location, auth_headers, expected_status="failed"
+    )
+    assert failed_job["error"]["code"] == error_code
+    result = api_client.get(f"{location}/result", headers=auth_headers)
+    assert_error_response(result, 409, "RESULT_UNAVAILABLE")
+
+
 def test_get_job_without_token_returns_unauthorized_error(api_client):
     response = api_client.get(MISSING_JOB_PATH)
 
@@ -117,21 +180,49 @@ def test_get_job_with_unknown_id_returns_not_found_error(api_client, auth_header
 
 
 def test_repeated_idempotency_key_after_completion_returns_original_response(
-    api_client, auth_headers, create_job_body, tmp_path
+    api_client, auth_headers, create_job_body, tmp_path, monkeypatch
 ):
+    executed_jobs = []
+    run = CompareTeams.run
+
+    def track_execution(tool, params, snapshot, context):
+        executed_jobs.append(context.job_id)
+        return run(tool, params, snapshot, context)
+
+    monkeypatch.setattr(CompareTeams, "run", track_execution)
     headers = {**auth_headers, "Idempotency-Key": "same-key-repeat-0001"}
 
     first = api_client.post("/api/v1/jobs", json=create_job_body, headers=headers)
     assert first.status_code == 202
     assert first.json()["status"] == "created"
-    wait_for_completed_job(api_client, first.headers["location"], auth_headers)
+    location = first.headers["location"]
+    completed_job = wait_for_completed_job(api_client, location, auth_headers)
+    original_result = api_client.get(f"{location}/result", headers=auth_headers)
+    assert original_result.status_code == 200
 
     second = api_client.post("/api/v1/jobs", json=create_job_body, headers=headers)
 
     assert second.status_code == 202
     assert second.json() == first.json()
-    assert second.headers["location"] == first.headers["location"]
+    assert second.headers["location"] == location
     assert count_jobs(tmp_path) == 1
+
+    # Исполнитель проходит очередь после повтора, пока обрабатывает контрольную задачу.
+    control = api_client.post(
+        "/api/v1/jobs",
+        json=create_job_body,
+        headers={**auth_headers, "Idempotency-Key": "same-key-control-0001"},
+    )
+    assert control.status_code == 202
+    wait_for_completed_job(api_client, control.headers["location"], auth_headers)
+    assert len(executed_jobs) == len(set(executed_jobs)) == 2
+
+    current = api_client.get(location, headers=auth_headers)
+    assert current.status_code == 200
+    assert current.json() == completed_job
+    result = api_client.get(f"{location}/result", headers=auth_headers)
+    assert result.status_code == 200
+    assert result.json() == original_result.json()
 
 
 def test_reusing_idempotency_key_with_different_body_is_conflict(
@@ -147,3 +238,80 @@ def test_reusing_idempotency_key_with_different_body_is_conflict(
     assert_error_response(second, 409, "IDEMPOTENCY_KEY_REUSED")
 
     assert count_jobs(tmp_path) == 1
+
+
+@pytest.mark.parametrize(
+    "first_state",
+    [State.CANCELLED, State.DONE],
+    ids=["cancel-first", "publish-first"],
+)
+def test_cancel_and_result_publication_follow_transaction_order(
+    api_client, auth_headers, create_job_body, tmp_path, monkeypatch, first_state
+):
+    repository = api_client.app.state.repository
+    dispatcher = api_client.app.state.dispatcher
+    save = repository._save
+    publish = dispatcher._save_transition
+    resolve_id = repository.resolve_id
+    publication_ready = Event()
+    publication_finished = Event()
+    first_write_started = Event()
+    competing_operation_started = Event()
+
+    def save_with_competing_operation(record):
+        if record.job.state is first_state and not first_write_started.is_set():
+            # Первая транзакция уже открыта. Удерживаем её до входа второй операции.
+            first_write_started.set()
+            assert competing_operation_started.wait(10)
+        save(record)
+
+    def publish_with_cancellation(transition):
+        publication_ready.set()
+        if first_state is State.CANCELLED:
+            assert first_write_started.wait(10)
+            competing_operation_started.set()
+        publish(transition)
+        publication_finished.set()
+
+    def resolve_id_during_publication(public_id, owner_id):
+        competing_operation_started.set()
+        return resolve_id(public_id, owner_id)
+
+    monkeypatch.setattr(repository, "_save", save_with_competing_operation)
+    monkeypatch.setattr(dispatcher, "_save_transition", publish_with_cancellation)
+    if first_state is State.DONE:
+        monkeypatch.setattr(repository, "resolve_id", resolve_id_during_publication)
+
+    created = api_client.post(
+        "/api/v1/jobs",
+        json=create_job_body,
+        headers={**auth_headers, "Idempotency-Key": "cancel-publication-key"},
+    )
+    assert created.status_code == 202
+    location = created.headers["location"]
+    job_id = created.json()["id"]
+    assert publication_ready.wait(10)
+    if first_state is State.DONE:
+        assert first_write_started.wait(10)
+
+    cancel_response = api_client.post(f"{location}/cancel", headers=auth_headers)
+    assert publication_finished.wait(10)
+
+    current = api_client.get(location, headers=auth_headers)
+    assert current.status_code == 200
+    assert current.json()["status"] == first_state.value
+    result = api_client.get(f"{location}/result", headers=auth_headers)
+    if first_state is State.CANCELLED:
+        assert cancel_response.status_code == 200
+        assert cancel_response.json()["status"] == "cancelled"
+        assert_error_response(result, 409, "RESULT_UNAVAILABLE")
+        with closing(sqlite3.connect(tmp_path / "var" / "jobs.sqlite")) as connection:
+            stored_result = connection.execute(
+                "SELECT result_json FROM jobs WHERE public_id = ?", (job_id,)
+            ).fetchone()
+        assert stored_result == (None,)
+    else:
+        assert_error_response(cancel_response, 409, "JOB_NOT_CANCELLABLE")
+        assert result.status_code == 200
+        assert result.json()["job_id"] == job_id
+        assert result.json()["data"]["sample_size"] == 10
