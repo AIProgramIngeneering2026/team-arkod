@@ -20,6 +20,9 @@ jobs:
 
       - name: Run tests with coverage
         run: uv run --locked coverage run -m pytest -q
+        
+      - name: Publish coverage summary
+        run: uv run --locked coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check coverage thresholds
         run: |
