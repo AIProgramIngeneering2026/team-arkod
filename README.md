@@ -50,3 +50,27 @@ Coverage.py измеряет покрытие строк и ветвей в `src
 
 Устройство Dispatcher, его зависимости и порядок подключения описаны в
 [docs/dispatcher.md](docs/dispatcher.md).
+
+### Внешнее расписание АПЛ
+
+Операция `GET /api/v1/matches` может получить расписание через адаптер
+`FootballDataClient` (`GET /v4/competitions/PL/matches`, текущий сезон).
+Поставщик: [football-data.org API v4](https://docs.football-data.org/general/v4/competition.html).
+Для реального источника задайте переменную `ARKOD_FOOTBALL_DATA_TOKEN` своим
+API-токеном (не сохраняйте его в репозитории). Необязательная переменная
+`ARKOD_FOOTBALL_DATA_BASE_URL` заменяет адрес `https://api.football-data.org/v4`,
+например на `http://127.0.0.1:8001/v4` для fake. Если обе переменные отсутствуют,
+как и раньше используется файл `ARKOD_MATCH_CACHE` (по умолчанию `var/matches.json`).
+При ошибке HTTP-источника используется имеющийся кэш; без пригодного кэша API
+возвращает `503 SERVICE_UNAVAILABLE`. В этой итерации HTTP-ответ не записывается
+в файл кэша, а получение снимков для Job остаётся на прежней реализации.
+
+Интеграционные тесты используют локальный HTTP fake без токена поставщика:
+
+```sh
+uv run --locked pytest -q tests/test_football_data_contract.py
+```
+
+Они входят в обычный запуск `uv run pytest -q` и действующий workflow Coverage.
+Строгая проверка успешного HTTP-статуса и заголовков, общий бюджет ожидания,
+повторы и семантическая регрессия относятся к следующим пунктам практики.

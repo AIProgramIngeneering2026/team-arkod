@@ -12,7 +12,7 @@ from arkod.api.auth import get_owner_id
 from arkod.api.errors import error_response
 
 from arkod.application.ports import SnapshotError
-from arkod.infrastructure.match_cache import MatchStatus, read_schedule
+from arkod.infrastructure.football_data import load_schedule
 
 router = APIRouter(prefix="/api/v1", tags=["Matches"])
 
@@ -76,7 +76,7 @@ def list_matches(
 
     
     try:
-        schedule = read_schedule()
+        schedule = load_schedule()
     except SnapshotError:
         return JSONResponse(
             status_code=503,
@@ -84,7 +84,7 @@ def list_matches(
                 code="SERVICE_UNAVAILABLE",
                 message="Расписание матчей временно недоступно.",
                 request_id=str(uuid4()),
-                details=[{"field": "service", "message": "Не удалось прочитать кэш расписания."}],
+                details=[{"field": "service", "message": "Не удалось получить расписание из источника или кэша."}],
             ),
         )
 

@@ -1,0 +1,148 @@
+"""Интеграция HTTP-вызова расписания через управляемый fake."""
+
+import json
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
+import jwt
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from arkod.api.matches import router
+from arkod.application.ports import SnapshotError
+from arkod.infrastructure.football_data import FootballDataClient
+
+
+PROVIDER_MATCH = {
+    "id": 987,
+    "utcDate": "2026-11-28T15:00:00Z",
+    "status": "FINISHED",
+    "matchday": 13,
+    "lastUpdated": "2026-11-28T18:00:00Z",
+    "homeTeam": {"id": 57, "name": "Arsenal FC", "shortName": "Arsenal"},
+    "awayTeam": {"id": 65, "name": "Manchester City FC", "shortName": "Man City"},
+    "score": {"fullTime": {"home": 2, "away": 1}},
+}
+VALID_BODY = json.dumps({"competition": {"code": "PL"}, "matches": [PROVIDER_MATCH]}).encode()
+VALID_HEADERS = {"Content-Type": "application/json; charset=utf-8", "X-API-Version": "v4"}
+
+
+@pytest.fixture
+def fake_provider(monkeypatch, tmp_path):
+    fake = {"status": 200, "headers": VALID_HEADERS.copy(), "body": VALID_BODY, "requests": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            fake["requests"].append((self.path, self.headers.get("Accept"),
+                                     self.headers.get("X-Auth-Token")))
+            if fake.get("disconnect"):
+                self.close_connection = True
+                return
+            self.send_response(fake["status"])
+            for name, value in fake["headers"].items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(fake["body"])))
+            self.end_headers()
+            self.wfile.write(fake["body"])
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    fake["url"] = f"http://127.0.0.1:{server.server_port}/v4"
+    fake["cache"] = tmp_path / "absent-cache.json"
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setenv("ARKOD_FOOTBALL_DATA_BASE_URL", fake["url"])
+    monkeypatch.delenv("ARKOD_FOOTBALL_DATA_TOKEN", raising=False)
+    monkeypatch.setenv("ARKOD_MATCH_CACHE", str(fake["cache"]))
+    try:
+        yield fake
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.fixture
+def matches_client(monkeypatch):
+    # Настоящий маршрутизатор и JWT-проверка; worker и БД Job здесь не нужны.
+    secret = "contract-test-secret-32-characters-minimum"
+    monkeypatch.setenv("ARKOD_JWT_SECRET", secret)
+    token = jwt.encode({"sub": "contract-user", "exp": int(datetime.now(UTC).timestamp()) + 3600},
+                       secret, algorithm="HS256")
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as client:
+        yield client
+
+
+def test_matches_success_uses_external_schedule(fake_provider, matches_client):
+    """6.1: проект возвращает данные поставщика, а не локальный кэш."""
+    response = matches_client.get("/api/v1/matches", params={"team_id": 57})
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [{
+            "id": 987,
+            "utc_date": "2026-11-28T15:00:00Z",
+            "status": "FINISHED",
+            "home_team": {"id": 57, "name": "Arsenal FC", "short_name": "Arsenal"},
+            "away_team": {"id": 65, "name": "Manchester City FC", "short_name": "Man City"},
+            "matchday": 13,
+            "score": {"home": 2, "away": 1},
+            "last_updated": "2026-11-28T18:00:00+00:00",
+        }],
+        "page": 1, "page_size": 20, "total": 1,
+    }
+    assert fake_provider["requests"] == [("/v4/competitions/PL/matches", "application/json", None)]
+    assert not fake_provider["cache"].exists()
+
+
+def test_adapter_sends_configured_token(fake_provider, monkeypatch, matches_client):
+    monkeypatch.setenv("ARKOD_FOOTBALL_DATA_TOKEN", "fake-token")
+    assert matches_client.get("/api/v1/matches").status_code == 200
+    assert fake_provider["requests"] == [("/v4/competitions/PL/matches", "application/json", "fake-token")]
+
+
+def test_source_failure_can_use_existing_cache(fake_provider, matches_client):
+    fake_provider["status"] = 503
+    fake_provider["cache"].write_text(json.dumps({
+        "last_updated": "2026-11-29T10:00:00Z",
+        "items": [{
+            "id": 111, "utc_date": "2026-12-01T15:00:00Z", "status": "TIMED",
+            "home_team": {"id": 1, "name": "Cached Home"},
+            "away_team": {"id": 2, "name": "Cached Away"},
+        }],
+    }), encoding="utf-8")
+
+    response = matches_client.get("/api/v1/matches")
+    assert response.status_code == 200
+    assert response.json()["items"][0]["id"] == 111
+    assert response.json()["items"][0]["last_updated"] == "2026-11-29T10:00:00+00:00"
+    assert len(fake_provider["requests"]) == 1
+
+
+
+def test_disconnected_source_is_unavailable(fake_provider, matches_client):
+    fake_provider["disconnect"] = True
+    with pytest.raises(SnapshotError) as error:
+        FootballDataClient(fake_provider["url"]).get_schedule()
+    assert error.value.code == "SOURCE_UNAVAILABLE"
+    response = matches_client.get("/api/v1/matches")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+
+
+def test_unconfigured_source_keeps_cache_behavior(fake_provider, matches_client, monkeypatch):
+    monkeypatch.delenv("ARKOD_FOOTBALL_DATA_BASE_URL")
+    fake_provider["cache"].write_text(json.dumps({
+        "last_updated": "2026-11-29T10:00:00Z", "items": [],
+    }), encoding="utf-8")
+    response = matches_client.get("/api/v1/matches")
+    assert response.status_code == 200
+    assert response.json() == {"items": [], "page": 1, "page_size": 20, "total": 0}
+    assert fake_provider["requests"] == []
