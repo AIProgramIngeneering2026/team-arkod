@@ -50,7 +50,12 @@ def _normalize_schedule(body: bytes) -> Schedule:
                 "score": score["fullTime"] if score is not None else None,
                 "last_updated": match.get("lastUpdated"),
             })
-        return Schedule.model_validate({"last_updated": datetime.now(UTC), "items": items})
+        schedule = Schedule.model_validate({"last_updated": datetime.now(UTC), "items": items})
+        for match in schedule.items:
+            score = match.score
+            if score is not None and any(goals is not None and goals < 0 for goals in (score.home, score.away)):
+                raise ValueError("Match goals must be non-negative")
+        return schedule
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         # ValidationError и JSONDecodeError наследуются от ValueError.
         raise SnapshotError("SOURCE_BAD_DATA", "Некорректный формат ответа источника") from exc
