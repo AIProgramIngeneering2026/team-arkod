@@ -146,3 +146,29 @@ def test_unconfigured_source_keeps_cache_behavior(fake_provider, matches_client,
     assert response.status_code == 200
     assert response.json() == {"items": [], "page": 1, "page_size": 20, "total": 0}
     assert fake_provider["requests"] == []
+
+
+@pytest.mark.parametrize(
+    ("status", "header_overrides", "reason"),
+    [
+        pytest.param(201, {}, "получен 201", id="unexpected-success-status"),
+        pytest.param(200, {"Content-Type": None}, "Content-Type", id="missing-content-type"),
+        pytest.param(200, {"Content-Type": "text/plain"}, "Content-Type", id="wrong-content-type"),
+        pytest.param(200, {"X-API-Version": None}, "X-API-Version", id="missing-api-version"),
+        pytest.param(200, {"X-API-Version": "v3"}, "X-API-Version", id="wrong-api-version"),
+    ],
+)
+def test_adapter_rejects_invalid_http_contract_with_valid_body(
+    fake_provider, status, header_overrides, reason
+):
+    fake_provider["status"] = status
+    for name, value in header_overrides.items():
+        if value is None:
+            del fake_provider["headers"][name]
+        else:
+            fake_provider["headers"][name] = value
+
+    with pytest.raises(SnapshotError, match=reason) as error:
+        FootballDataClient(fake_provider["url"]).get_schedule()
+
+    assert error.value.code == "SOURCE_BAD_DATA"

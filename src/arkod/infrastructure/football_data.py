@@ -72,15 +72,33 @@ class FootballDataClient:
         headers = {"Accept": "application/json"}
         if self.token:
             headers["X-Auth-Token"] = self.token
+
         request = Request(f"{self.base_url}/competitions/PL/matches", headers=headers)
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
                 body = response.read()
+
+                if response.status != 200:
+                    raise _status_error(response.status)
+
+                if response.headers.get_content_type() != "application/json":
+                    raise SnapshotError(
+                        "SOURCE_BAD_DATA",
+                        "Ожидался заголовок Content-Type со значением application/json",
+                    )
+
+                if response.headers.get("X-API-Version", "").strip() != "v4":
+                    raise SnapshotError(
+                        "SOURCE_BAD_DATA",
+                        "Ожидался заголовок X-API-Version со значением v4",
+                    )
         except HTTPError as exc:
             exc.close()
             raise _status_error(exc.code) from exc
         except (OSError, HTTPException) as exc:
-            raise SnapshotError("SOURCE_UNAVAILABLE", "Не удалось получить ответ источника") from exc
+            raise SnapshotError(
+                "SOURCE_UNAVAILABLE", "Не удалось получить ответ источника"
+            ) from exc
 
         return _normalize_schedule(body)
 
