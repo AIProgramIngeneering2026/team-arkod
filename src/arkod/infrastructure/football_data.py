@@ -1,23 +1,19 @@
 """HTTP-адаптер расписания football-data.org (API v4)."""
 
+import asyncio
 import json
 import os
 from datetime import UTC, datetime
-from http.client import HTTPException
-from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import httpx
 
 from arkod.application.ports import SnapshotError
 from arkod.infrastructure.match_cache import Schedule, read_schedule
 
 
 DEFAULT_BASE_URL = "https://api.football-data.org/v4"
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Не скрываем 3xx и не передаём X-Auth-Token другому адресу.
-        return None
+RETRYABLE_STATUSES = {502, 503, 504}
+RETRY_DELAY = 0.1
 
 
 def _status_error(status: int) -> SnapshotError:
@@ -26,6 +22,12 @@ def _status_error(status: int) -> SnapshotError:
     if 400 <= status <= 599:
         return SnapshotError("SOURCE_UNAVAILABLE", f"Источник вернул HTTP {status}")
     return SnapshotError("SOURCE_BAD_DATA", f"Ожидался HTTP 200, получен {status}")
+
+
+def _is_retryable(error: Exception) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in RETRYABLE_STATUSES
+    return isinstance(error, (TimeoutError, httpx.NetworkError, httpx.RemoteProtocolError))
 
 
 def _normalize_team(team: dict) -> dict:
@@ -62,64 +64,84 @@ def _normalize_schedule(body: bytes) -> Schedule:
 
 
 class FootballDataClient:
-    """Одна попытка GET; адрес поставщика можно заменить локальным fake."""
+    """Загрузка расписания с ограниченным временем ожидания и числом попыток."""
 
     def __init__(
         self, base_url: str = DEFAULT_BASE_URL, token: str | None = None,
-        timeout: float = 5.0,
+        timeout: float = 3.0, total_timeout: float = 5.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
-        self._opener = build_opener(_NoRedirect())
+        self.total_timeout = total_timeout
 
-    def get_schedule(self) -> Schedule:
+    async def get_schedule(self) -> Schedule:
         headers = {"Accept": "application/json"}
         if self.token:
             headers["X-Auth-Token"] = self.token
 
-        request = Request(f"{self.base_url}/competitions/PL/matches", headers=headers)
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                body = response.read()
-
-                if response.status != 200:
-                    raise _status_error(response.status)
-
-                if response.headers.get_content_type() != "application/json":
-                    raise SnapshotError(
-                        "SOURCE_BAD_DATA",
-                        "Ожидался заголовок Content-Type со значением application/json",
-                    )
-
-                if response.headers.get("X-API-Version", "").strip() != "v4":
-                    raise SnapshotError(
-                        "SOURCE_BAD_DATA",
-                        "Ожидался заголовок X-API-Version со значением v4",
-                    )
-        except HTTPError as exc:
-            exc.close()
-            raise _status_error(exc.code) from exc
-        except (OSError, HTTPException) as exc:
+            async with asyncio.timeout(self.total_timeout):
+                # Редирект мог бы скрыть нарушение контракта или передать токен другому хосту.
+                async with httpx.AsyncClient(
+                    headers=headers, timeout=None, follow_redirects=False,
+                ) as client:
+                    try:
+                        body = await self._read_response(client)
+                    except (TimeoutError, httpx.RequestError, httpx.HTTPStatusError) as exc:
+                        if not _is_retryable(exc):
+                            raise
+                        await asyncio.sleep(RETRY_DELAY)
+                        body = await self._read_response(client)
+        except httpx.HTTPStatusError as exc:
+            raise _status_error(exc.response.status_code) from exc
+        except TimeoutError as exc:
+            raise SnapshotError("SOURCE_UNAVAILABLE", "Истекло время ожидания ответа источника") from exc
+        except httpx.DecodingError as exc:
+            raise SnapshotError("SOURCE_BAD_DATA", "Некорректное кодирование ответа источника") from exc
+        except httpx.RequestError as exc:
             raise SnapshotError(
                 "SOURCE_UNAVAILABLE", "Не удалось получить ответ источника"
             ) from exc
 
         return _normalize_schedule(body)
 
+    async def _read_response(self, client: httpx.AsyncClient) -> bytes:
+        async with (
+            asyncio.timeout(self.timeout),
+            client.stream("GET", f"{self.base_url}/competitions/PL/matches") as response,
+        ):
+            response.raise_for_status()
+            body = await response.aread()
 
-def load_schedule() -> Schedule:
+            if response.status_code != 200:
+                raise _status_error(response.status_code)
+            content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if content_type != "application/json":
+                raise SnapshotError(
+                    "SOURCE_BAD_DATA",
+                    "Ожидался заголовок Content-Type со значением application/json",
+                )
+            if response.headers.get("X-API-Version", "").strip() != "v4":
+                raise SnapshotError(
+                    "SOURCE_BAD_DATA",
+                    "Ожидался заголовок X-API-Version со значением v4",
+                )
+            return body
+
+
+async def load_schedule() -> Schedule:
     """При настроенном HTTP-источнике загрузить расписание; иначе читать кэш."""
     base_url = os.getenv("ARKOD_FOOTBALL_DATA_BASE_URL")
     token = os.getenv("ARKOD_FOOTBALL_DATA_TOKEN")
     if not base_url and not token:
-        return read_schedule()
+        return await asyncio.to_thread(read_schedule)
 
     try:
-        return FootballDataClient(base_url or DEFAULT_BASE_URL, token).get_schedule()
+        return await FootballDataClient(base_url or DEFAULT_BASE_URL, token).get_schedule()
     except SnapshotError as source_error:
         try:
-            return read_schedule()
+            return await asyncio.to_thread(read_schedule)
         except SnapshotError:
             # Не маскируем причину отказа внешней интеграции отсутствующим кэшем.
             raise source_error from None
