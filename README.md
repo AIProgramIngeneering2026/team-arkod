@@ -87,3 +87,4 @@ uv run --locked pytest -q tests/test_football_data_contract.py
 ```
 
 Они входят в обычный запуск `uv run pytest -q` и действующий workflow Coverage.
+
