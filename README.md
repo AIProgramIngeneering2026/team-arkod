@@ -56,6 +56,12 @@ Coverage.py измеряет покрытие строк и ветвей в `src
 Операция `GET /api/v1/matches` может получить расписание через адаптер
 `FootballDataClient` (`GET /v4/competitions/PL/matches`, текущий сезон).
 Поставщик: [football-data.org API v4](https://docs.football-data.org/general/v4/competition.html).
+
+Адаптер принимает расписание только из ответа `HTTP 200` с типом содержимого
+`application/json` и заголовком `X-API-Version: v4`. Если ответ имеет статус
+`2xx`, но нарушает эти условия, адаптер возвращает `SOURCE_BAD_DATA`, даже
+если тело содержит валидный JSON.
+
 Для реального источника задайте переменную `ARKOD_FOOTBALL_DATA_TOKEN` своим
 API-токеном (не сохраняйте его в репозитории). Необязательная переменная
 `ARKOD_FOOTBALL_DATA_BASE_URL` заменяет адрес `https://api.football-data.org/v4`,
