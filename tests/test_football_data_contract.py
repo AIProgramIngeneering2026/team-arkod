@@ -108,6 +108,20 @@ def test_adapter_sends_configured_token(fake_provider, monkeypatch, matches_clie
     assert fake_provider["requests"] == [("/v4/competitions/PL/matches", "application/json", "fake-token")]
 
 
+@pytest.mark.parametrize("side", ["home", "away"])
+def test_matches_rejects_negative_provider_score(fake_provider, matches_client, side):
+    full_time = {"home": 0, "away": 0}
+    full_time[side] = -1
+    match = {**PROVIDER_MATCH, "score": {"fullTime": full_time}}
+    fake_provider["body"] = json.dumps({"competition": {"code": "PL"}, "matches": [match]}).encode()
+
+    response = matches_client.get("/api/v1/matches")
+
+    assert fake_provider["requests"] == [("/v4/competitions/PL/matches", "application/json", None)]
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+
+
 def test_source_failure_can_use_existing_cache(fake_provider, matches_client):
     fake_provider["status"] = 503
     fake_provider["cache"].write_text(json.dumps({
