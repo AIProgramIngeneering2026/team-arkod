@@ -50,7 +50,7 @@ class Schedule(BaseModel):
 
 
 @router.get("/matches")
-def list_matches(
+async def list_matches(
     owner_id: Annotated[str, Depends(get_owner_id)],
     date_from: date | None = None,
     date_to: date | None = None,
@@ -76,7 +76,7 @@ def list_matches(
 
     
     try:
-        schedule = load_schedule()
+        schedule = await load_schedule()
     except SnapshotError:
         return JSONResponse(
             status_code=503,

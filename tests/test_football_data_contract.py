@@ -1,9 +1,11 @@
 """Интеграция HTTP-вызова расписания через управляемый fake."""
 
+import asyncio
 import json
 from datetime import UTC, datetime
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 
 import jwt
 import pytest
@@ -12,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from arkod.api.matches import router
 from arkod.application.ports import SnapshotError
+from arkod.infrastructure import football_data
 from arkod.infrastructure.football_data import FootballDataClient
 
 
@@ -31,21 +34,33 @@ VALID_HEADERS = {"Content-Type": "application/json; charset=utf-8", "X-API-Versi
 
 @pytest.fixture
 def fake_provider(monkeypatch, tmp_path):
-    fake = {"status": 200, "headers": VALID_HEADERS.copy(), "body": VALID_BODY, "requests": []}
+    fake = {"status": 200, "headers": VALID_HEADERS.copy(), "body": VALID_BODY,
+            "requests": [], "responses": []}
+    stopped = Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             fake["requests"].append((self.path, self.headers.get("Accept"),
                                      self.headers.get("X-Auth-Token")))
-            if fake.get("disconnect"):
+            overrides = fake["responses"].pop(0) if fake["responses"] else {}
+            response = fake | overrides
+            if response.get("disconnect"):
                 self.close_connection = True
                 return
-            self.send_response(fake["status"])
-            for name, value in fake["headers"].items():
+            if stopped.wait(response.get("headers_delay", 0)):
+                return
+            self.send_response(response["status"])
+            for name, value in response["headers"].items():
                 self.send_header(name, value)
-            self.send_header("Content-Length", str(len(fake["body"])))
-            self.end_headers()
-            self.wfile.write(fake["body"])
+            body = response["body"]
+            self.send_header("Content-Length", str(len(body)))
+            try:
+                self.end_headers()
+                if not stopped.wait(response.get("body_delay", 0)):
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # После тайм-аута или ответа с ошибкой клиент может закрыть сокет.
+                pass
 
         def log_message(self, *_):
             pass
@@ -63,6 +78,7 @@ def fake_provider(monkeypatch, tmp_path):
     try:
         yield fake
     finally:
+        stopped.set()
         server.shutdown()
         server.server_close()
         thread.join()
@@ -79,6 +95,16 @@ def matches_client(monkeypatch):
     app.include_router(router)
     with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as client:
         yield client
+
+
+@pytest.fixture
+def set_source_timeouts(monkeypatch):
+    def configure(*, attempt, total):
+        monkeypatch.setattr(football_data, "FootballDataClient", partial(
+            FootballDataClient, timeout=attempt, total_timeout=total,
+        ))
+
+    return configure
 
 
 def test_matches_success_uses_external_schedule(fake_provider, matches_client):
@@ -137,14 +163,63 @@ def test_source_failure_can_use_existing_cache(fake_provider, matches_client):
     assert response.status_code == 200
     assert response.json()["items"][0]["id"] == 111
     assert response.json()["items"][0]["last_updated"] == "2026-11-29T10:00:00+00:00"
-    assert len(fake_provider["requests"]) == 1
+    assert len(fake_provider["requests"]) == 2
 
+
+def test_slow_attempt_times_out_and_next_attempt_succeeds(
+    fake_provider, matches_client, set_source_timeouts
+):
+    set_source_timeouts(attempt=0.3, total=3)
+    fake_provider["responses"] = [{"body_delay": 1.4}]
+
+    response = matches_client.get("/api/v1/matches")
+
+    assert response.status_code == 200
+    assert response.json()["items"][0]["id"] == 987
+    assert len(fake_provider["requests"]) == 2
+
+
+def test_total_timeout_cancels_body_read_on_second_attempt(
+    fake_provider, matches_client, set_source_timeouts
+):
+    set_source_timeouts(attempt=1.5, total=0.9)
+    fake_provider["responses"] = [
+        {"status": 503, "headers_delay": 0.4},
+        {"body_delay": 0.65},
+    ]
+
+    response = matches_client.get("/api/v1/matches")
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+    assert len(fake_provider["requests"]) == 2
+
+
+def test_temporary_provider_failure_is_retried(fake_provider, matches_client):
+    fake_provider["responses"] = [{"status": 503}]
+
+    response = matches_client.get("/api/v1/matches")
+
+    assert response.status_code == 200
+    assert response.json()["items"][0]["id"] == 987
+    assert len(fake_provider["requests"]) == 2
+
+
+@pytest.mark.parametrize("status", [401, 429])
+def test_provider_refusal_is_not_retried(fake_provider, matches_client, status):
+    fake_provider["responses"] = [{"status": status}]
+
+    response = matches_client.get("/api/v1/matches")
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+    assert len(fake_provider["requests"]) == 1
 
 
 def test_disconnected_source_is_unavailable(fake_provider, matches_client):
     fake_provider["disconnect"] = True
     with pytest.raises(SnapshotError) as error:
-        FootballDataClient(fake_provider["url"]).get_schedule()
+        asyncio.run(FootballDataClient(fake_provider["url"]).get_schedule())
     assert error.value.code == "SOURCE_UNAVAILABLE"
     response = matches_client.get("/api/v1/matches")
     assert response.status_code == 503
@@ -183,6 +258,7 @@ def test_adapter_rejects_invalid_http_contract_with_valid_body(
             fake_provider["headers"][name] = value
 
     with pytest.raises(SnapshotError, match=reason) as error:
-        FootballDataClient(fake_provider["url"]).get_schedule()
+        asyncio.run(FootballDataClient(fake_provider["url"]).get_schedule())
 
     assert error.value.code == "SOURCE_BAD_DATA"
+    assert len(fake_provider["requests"]) == 1
