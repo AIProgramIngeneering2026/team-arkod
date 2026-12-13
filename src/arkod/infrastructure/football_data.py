@@ -112,7 +112,6 @@ class FootballDataClient:
             client.stream("GET", f"{self.base_url}/competitions/PL/matches") as response,
         ):
             response.raise_for_status()
-            body = await response.aread()
 
             if response.status_code != 200:
                 raise _status_error(response.status_code)
@@ -127,7 +126,7 @@ class FootballDataClient:
                     "SOURCE_BAD_DATA",
                     "Ожидался заголовок X-API-Version со значением v4",
                 )
-            return body
+            return await response.aread()
 
 
 async def load_schedule() -> Schedule:

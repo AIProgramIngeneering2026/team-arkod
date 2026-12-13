@@ -179,6 +179,20 @@ def test_slow_attempt_times_out_and_next_attempt_succeeds(
     assert len(fake_provider["requests"]) == 2
 
 
+def test_wrong_api_version_is_rejected_before_reading_slow_body(fake_provider):
+    fake_provider["responses"] = [{
+        "headers": {**VALID_HEADERS, "X-API-Version": "v3"},
+        "body_delay": 1.4,
+    }]
+    client = FootballDataClient(fake_provider["url"], timeout=0.5, total_timeout=3)
+
+    with pytest.raises(SnapshotError, match="X-API-Version") as error:
+        asyncio.run(client.get_schedule())
+
+    assert error.value.code == "SOURCE_BAD_DATA"
+    assert len(fake_provider["requests"]) == 1
+
+
 def test_total_timeout_cancels_body_read_on_second_attempt(
     fake_provider, matches_client, set_source_timeouts
 ):
