@@ -1,5 +1,7 @@
 """Сквозные проверки API, единого формата ошибок и идемпотентности."""
 
+import json
+import logging
 import sqlite3
 from contextlib import closing
 from threading import Event
@@ -8,8 +10,10 @@ from time import monotonic, sleep
 import pytest
 from fastapi.testclient import TestClient
 
+from arkod.application.ports import SnapshotError
 from arkod.domain.job import State
 from arkod.domain.tool import CompareTeams
+from arkod.infrastructure.match_cache import CachedMatchData
 
 
 MISSING_JOB_PATH = "/api/v1/jobs/00000000-0000-4000-8000-000000000001"
@@ -43,6 +47,7 @@ def assert_error_response(response, status_code: int, code: str):
     assert isinstance(error["message"], str) and error["message"]
     assert isinstance(error["details"], list)
     assert isinstance(error["request_id"], str) and error["request_id"]
+    assert error["request_id"] == response.headers["X-Correlation-ID"]
     for detail in error["details"]:
         assert set(detail) == {"field", "message"}
         assert isinstance(detail["field"], str) and detail["field"]
@@ -116,6 +121,80 @@ def test_completed_job_and_result_survive_app_restart(api_app, auth_headers, cre
         result = restarted_client.get(f"{location}/result", headers=auth_headers)
         assert result.status_code == 200
         assert result.json() == original_result
+
+
+@pytest.mark.parametrize("final_status", ["done", "failed"])
+def test_job_correlation_in_event_log(
+    api_app, auth_headers, create_job_body, caplog, monkeypatch, final_status,
+):
+    caplog.set_level(logging.INFO, logger="arkod.events")
+    fake_secret = "fake-secret-that-must-not-be-logged"
+    error_code = None
+    if final_status == "failed":
+        error_code = "SOURCE_UNAVAILABLE"
+
+        def unavailable(*args):
+            raise SnapshotError(error_code, fake_secret)
+
+        monkeypatch.setattr(CachedMatchData, "get_snapshot", unavailable)
+
+    with TestClient(api_app) as client:
+        created = client.post(
+            "/api/v1/jobs",
+            json=create_job_body,
+            headers={
+                **auth_headers,
+                "Idempotency-Key": fake_secret,
+                "X-Correlation-ID": fake_secret,
+            },
+        )
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+        create_id = created.headers["X-Correlation-ID"]
+        location = created.headers["Location"]
+        wait_for_completed_job(client, location, auth_headers, expected_status=final_status)
+
+        status = client.get(location, headers=auth_headers, params={"extra": fake_secret})
+        assert status.status_code == 200
+        assert status.json()["id"] == job_id
+        assert status.json()["status"] == final_status
+        status_id = status.headers["X-Correlation-ID"]
+        assert status_id != create_id
+        assert create_id != fake_secret
+
+        invalid = client.post(
+            "/api/v1/jobs",
+            json={**create_job_body, "match_id": fake_secret},
+            headers={**auth_headers, "Idempotency-Key": fake_secret},
+        )
+        assert_error_response(invalid, 422, "VALIDATION_ERROR")
+
+    assert fake_secret not in caplog.text
+    assert auth_headers["Authorization"].removeprefix("Bearer ") not in caplog.text
+    events = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "arkod.events"
+    ]
+
+    http_events = {
+        event["correlation_id"]: event
+        for event in events
+        if event["event"] == "http_request"
+    }
+    for request_id, method, code in ((create_id, "POST", 202), (status_id, "GET", 200)):
+        event = http_events[request_id]
+        assert event["method"] == method
+        assert event["status_code"] == code
+        assert event["job_id"] == job_id
+
+    worker = [event for event in events if event["event"].startswith("job_")]
+    assert [(event["event"], event["status"]) for event in worker] == [
+        ("job_started", "running"),
+        ("job_finished", final_status),
+    ]
+    assert all(event["job_id"] == job_id and event["correlation_id"] == create_id for event in worker)
+    assert worker[-1]["error_code"] == error_code
 
 
 @pytest.mark.parametrize(
