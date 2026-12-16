@@ -196,10 +196,10 @@ def test_wrong_api_version_is_rejected_before_reading_slow_body(fake_provider):
 def test_total_timeout_cancels_body_read_on_second_attempt(
     fake_provider, matches_client, set_source_timeouts
 ):
-    set_source_timeouts(attempt=1.5, total=0.9)
+    set_source_timeouts(attempt=4.0, total=2.5)
     fake_provider["responses"] = [
-        {"status": 503, "headers_delay": 0.4},
-        {"body_delay": 0.65},
+        {"status": 503, "headers_delay": 1.0},
+        {"body_delay": 2.0},
     ]
 
     response = matches_client.get("/api/v1/matches")
