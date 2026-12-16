@@ -17,7 +17,10 @@ from arkod.application.dispatcher import Dispatcher, ResultNotReady, ResultUnava
 from arkod.application.ports import SnapshotError
 from arkod.application.registry import Registry
 from arkod.domain.tool import CompareTeams, PredictMatch
+import os
+
 from arkod.infrastructure.sqlite_job_repository import SQLiteJobRepository
+from arkod.infrastructure.postgres_job_repository import PostgresJobRepository
 
 
 from arkod.application.dispatcher import JobNotCancellable
@@ -32,7 +35,12 @@ from arkod.api.body_limit import BodyLimitMiddleware
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    repository = SQLiteJobRepository("var/jobs.sqlite")
+    database_url = os.getenv("DATABASE_URL")
+
+    if database_url:
+        repository = PostgresJobRepository(database_url)
+    else:
+        repository = SQLiteJobRepository("var/jobs.sqlite")
     try:
         registry = Registry()
         registry.register(CompareTeams())
