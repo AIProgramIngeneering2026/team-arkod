@@ -1,5 +1,3 @@
-from uuid import uuid4
-
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -32,6 +30,7 @@ from threading import Event, Thread
 from arkod.infrastructure.match_cache import CachedMatchData
 
 from arkod.api.body_limit import BodyLimitMiddleware
+from arkod.api.correlation import CorrelationMiddleware
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -65,13 +64,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="ARKOD API", lifespan=lifespan)
 app.add_middleware(BodyLimitMiddleware)
+app.add_middleware(CorrelationMiddleware)
 app.include_router(jobs_router)
 app.include_router(matches_router)
 
 @app.exception_handler(RequestValidationError)
 async def handle_validation_error(request: Request, exc: RequestValidationError):
     errors = exc.errors()
-    request_id = str(uuid4())
+    request_id = request.state.correlation_id
 
     if any(item["type"] == "json_invalid" for item in errors):
         body = error_response(
@@ -96,27 +96,12 @@ async def handle_validation_error(request: Request, exc: RequestValidationError)
     )
     return JSONResponse(status_code=422, content=body)
 
-@app.exception_handler(Exception)
-async def handle_unexpected_error(request: Request, exc: Exception):
-    return JSONResponse(
-        status_code=500,
-        content=error_response(
-            code="INTERNAL_ERROR",
-            message="Внутренняя ошибка сервера.",
-            request_id=str(uuid4()),
-            details=[{
-                "field": "request",
-                "message": "Передайте request_id службе поддержки.",
-            }],
-        ),
-    )
-
 @app.exception_handler(Unauthorized)
 async def handle_unauthorized(request: Request, exc: Unauthorized):
     body = error_response(
         code="UNAUTHORIZED",
         message="Требуется аутентификация.",
-        request_id=str(uuid4()),
+        request_id=request.state.correlation_id,
         details=[{
             "field": "Authorization",
             "message": "Передайте действительный Bearer-токен.",
@@ -147,7 +132,7 @@ async def handle_dispatcher_error(request: Request, exc: DispatcherError):
         content=error_response(
             code=exc.code if status != 500 else "INTERNAL_ERROR",
             message=message,
-            request_id=str(uuid4()),
+            request_id=request.state.correlation_id,
             details=[{"field": field, "message": message}],
         ),
     )

@@ -1,7 +1,6 @@
-from uuid import uuid4
-
 from starlette.responses import JSONResponse
 
+from arkod.api.correlation import request_correlation_id
 from arkod.api.errors import error_response
 
 
@@ -27,7 +26,7 @@ class BodyLimitMiddleware:
                     content=error_response(
                         code="PAYLOAD_TOO_LARGE",
                         message="Тело запроса слишком большое.",
-                        request_id=str(uuid4()),
+                        request_id=request_correlation_id(scope),
                         details=[{
                             "field": "request.body",
                             "message": "Максимальный размер — 65536 байт.",
