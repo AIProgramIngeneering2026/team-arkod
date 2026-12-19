@@ -68,6 +68,30 @@ def test_connection(repo):
     assert repo.ping() is True
 
 
+def test_readiness_recovers_after_connection_failure(postgres_url, api_app, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("DATABASE_URL", postgres_url)
+    with TestClient(api_app) as client:
+        ready = client.get("/health/ready")
+        assert ready.status_code == 200
+        assert ready.json() == {"status": "ready"}
+
+        def disconnected(*args, **kwargs):
+            raise psycopg.OperationalError("connection unavailable")
+
+        with monkeypatch.context() as outage:
+            outage.setattr(psycopg, "connect", disconnected)
+            ready = client.get("/health/ready")
+            assert ready.status_code == 503
+            assert ready.json() == {"status": "not_ready"}
+            assert client.get("/health/live").status_code == 200
+
+        ready = client.get("/health/ready")
+        assert ready.status_code == 200
+        assert ready.json() == {"status": "ready"}
+
+
 def test_migrations_repeatable(repo, postgres_url):
     repo.migrate()
     repo.migrate()

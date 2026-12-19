@@ -21,6 +21,53 @@ tags:
 security:
   - bearerAuth: []
 paths:
+  /health/live:
+    servers:
+      - url: /
+    get:
+      tags: [Health]
+      operationId: liveness
+      summary: Проверка работоспособности HTTP-приложения.
+      security: []
+      responses:
+        '200':
+          description: Приложение отвечает.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [alive] }
+
+  /health/ready:
+    servers:
+      - url: /
+    get:
+      tags: [Health]
+      operationId: readiness
+      summary: Проверка доступности хранилища Job.
+      security: []
+      responses:
+        '200':
+          description: Хранилище доступно.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [ready] }
+        '503':
+          description: Хранилище временно недоступно.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [not_ready] }
+
   /matches:
     get:
       tags: [Matches]

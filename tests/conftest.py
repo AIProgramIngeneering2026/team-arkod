@@ -57,6 +57,7 @@ def match_cache(tmp_path, create_job_body):
 def api_app(tmp_path, monkeypatch, match_cache):
     # Lifespan приложения создаёт var/jobs.sqlite в рабочем каталоге.
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("ARKOD_MATCH_CACHE", str(match_cache))
     monkeypatch.delenv("ARKOD_FOOTBALL_DATA_BASE_URL", raising=False)
     monkeypatch.delenv("ARKOD_FOOTBALL_DATA_TOKEN", raising=False)

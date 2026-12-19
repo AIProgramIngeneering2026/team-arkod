@@ -32,6 +32,83 @@
 
 ## Разработка
 
+### Запуск из чистого клона через Docker Compose
+
+Требуется Docker с Compose v2. Из корня репозитория выполните одну команду:
+
+```sh
+docker compose up --build -d --wait
+```
+
+Compose запускает PostgreSQL 17 и ждёт его готовности перед запуском API.
+Приложение применяет миграции при старте. Job сохраняются в именованном томе
+`pgdata`. Для локальной демонстрации используются публичные тестовые настройки
+и искусственное расписание с матчем `123`. Личные токены и файл `.env` не нужны.
+При необходимости скопируйте `.env.example` в `.env` и измените настройки.
+Порт API по умолчанию — 8080, доступен только на localhost.
+Документация API открывается по адресу `http://localhost:8080/docs`.
+
+**Проверка состояния сервиса (практика 7.3)**
+
+```sh
+docker compose ps
+curl -i http://localhost:8080/health/live
+curl -i http://localhost:8080/health/ready
+```
+
+В Windows PowerShell используйте `curl.exe` вместо `curl`.
+Обе проверки доступны без авторизации. Liveness возвращает `200` и
+`{"status":"alive"}`, когда HTTP-приложение отвечает. Readiness при каждом
+запросе проверяет соединение с выбранным хранилищем Job и возвращает `200` с
+`{"status":"ready"}` или `503` с `{"status":"not_ready"}`.
+Внешний футбольный API не участвует в проверке. Для PostgreSQL используется
+новое соединение с таймаутом подключения 3 секунды. Проверка выполняется
+в рабочем потоке HTTP-сервера, поэтому ожидание БД не блокирует liveness.
+При локальном запуске без `DATABASE_URL` проверяется SQLite.
+
+Воспроизведение отказа PostgreSQL:
+
+```sh
+docker compose stop db
+curl -i http://localhost:8080/health/ready
+curl -i http://localhost:8080/health/live
+docker compose start db
+curl -i http://localhost:8080/health/ready
+```
+
+При остановленной БД ожидаются соответственно `503` и `200`.
+После запуска БД дождитесь готовности PostgreSQL и повторите последний запрос.
+Readiness вернёт `200` без перезапуска API.
+
+**Тесты в Docker**
+
+```sh
+docker compose run --rm app sh -c 'TEST_DATABASE_URL="$DATABASE_URL" DATABASE_URL= python -m pytest -q'
+```
+
+Тесты PostgreSQL создают отдельные временные схемы. Остальные тесты используют
+SQLite и локальные fake. Состояние запущенного сервиса можно также проверить
+через демонстрационную Job с JWT, сгенерированным внутри контейнера:
+
+```sh
+docker compose exec app python -c "import jwt, os, time; print(jwt.encode({'sub':'demo','exp':int(time.time())+3600}, os.environ['ARKOD_JWT_SECRET'], algorithm='HS256'))"
+```
+
+В Swagger UI (`/docs`) нажмите **Authorize**, вставьте полученный токен и
+выполните `POST /api/v1/jobs` с `Idempotency-Key` длиной от 16 символов и телом
+`{"operation":"compare_teams","match_id":123}`. Затем запросите состояние
+и результат по возвращённому UUID.
+
+**Остановка**
+
+```sh
+docker compose down
+```
+
+Том PostgreSQL сохраняется между запусками.
+
+### Локальная разработка без Docker
+
 Требуется Python 3.14 и uv. Установка зависимостей: `uv sync --locked`.
 Запуск тестов: `uv run pytest -q`. Сборка пакета: `uv build --wheel`.
 
