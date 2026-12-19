@@ -20,8 +20,20 @@ from arkod.application.ports import (
 )
 from arkod.domain.job import Job, State
 from arkod.domain.tool.models import Tool, ToolContext, ToolError, ToolResult
+from arkod.event_log import log_event
 
-logger = logging.getLogger(__name__)
+
+def _log_job(event: str, record: JobRecord) -> None:
+    job = record.job
+    log_event(
+        event,
+        level=logging.WARNING if job.error_code else logging.INFO,
+        job_id=job.public_id,
+        correlation_id=record.correlation_id,
+        operation=job.operation,
+        status=job.state.value,
+        error_code=job.error_code,
+    )
 
 
 class UnknownOperation(DispatcherError):
@@ -169,7 +181,9 @@ class Dispatcher:
         if record is None:
             return False
         if record.job.state != State.RUNNING:
+            _log_job("job_finished", record)
             return True
+        _log_job("job_started", record)
         operation, params = record.job.operation, dict(record.job.params)
         correlation_id = record.correlation_id
 
@@ -193,7 +207,7 @@ class Dispatcher:
             self._defer(self._storage_failure(job_id, execution_id))
             raise
         except Exception:
-            result = self._internal_error(context)
+            result = self._internal_error()
         else:
             try:
                 result = tool.run(validated, snapshot, context)
@@ -202,7 +216,7 @@ class Dispatcher:
                 self._defer(self._storage_failure(job_id, execution_id))
                 raise
             except Exception:
-                result = self._internal_error(context)
+                result = self._internal_error()
 
         self._publish(_PendingTransition(job_id, execution_id, result))
         return True
@@ -235,10 +249,11 @@ class Dispatcher:
     def _save_transition(self, transition: _PendingTransition) -> None:
         with self._repository.transaction(transition.job_id) as record:
             # Проверка отмены и публикация итога защищены одной транзакцией.
-            if (
+            applied = (
                 record.job.state == State.RUNNING
                 and record.execution_id == transition.execution_id
-            ):
+            )
+            if applied:
                 result = transition.result
                 if result is None:
                     record.job.wait_quota()
@@ -252,14 +267,12 @@ class Dispatcher:
                     record.job.cancel()
         with self._pending_lock:
             self._pending.pop((transition.job_id, transition.execution_id), None)
+        if applied:
+            event = "job_waiting_quota" if record.job.state == State.WAITING_QUOTA else "job_finished"
+            _log_job(event, record)
 
     @staticmethod
-    def _internal_error(context: ToolContext) -> ToolResult:
-        logger.exception(
-            "Ошибка выполнения Job %s, correlation_id=%s",
-            context.job_id,
-            context.correlation_id,
-        )
+    def _internal_error() -> ToolResult:
         return ToolResult(
             "error",
             None,
@@ -323,15 +336,13 @@ class Dispatcher:
                 self._save_transition(transition)
                 processed.add(transition.job_id)
             except StorageError:
-                logger.exception(
-                    "Не удалось сохранить отложенный переход Job %s", transition.job_id
-                )
+                log_event("worker_publish_error", level=logging.ERROR)
         for job_id in self._repository.pending_ids():
             try:
                 if self.execute(job_id):
                     processed.add(job_id)
             except StorageError:
-                logger.exception("Сбой хранилища при выполнении Job %s", job_id)
+                log_event("worker_storage_error", level=logging.ERROR)
         return len(processed)
 
     def run(self, stop: Event, *, poll_interval: float = 1) -> None:
@@ -346,7 +357,7 @@ class Dispatcher:
             try:
                 self.run_once()
             except Exception:
-                logger.exception("Ошибка фонового цикла Dispatcher")
+                log_event("worker_loop_error", level=logging.ERROR)
             stop.wait(poll_interval)
 
     def recover(self) -> int:

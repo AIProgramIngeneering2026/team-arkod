@@ -1,18 +1,15 @@
 from typing import Annotated
-from uuid import uuid4
+from uuid import UUID
 
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse
 
 from arkod.api.errors import error_response
 from arkod.api.schemas import CreateJobRequest
 
-from fastapi import APIRouter, Depends, Header,Request
 from arkod.application.ports import IdempotencyConflict, StorageError
 
 from arkod.api.auth import get_owner_id
-
-from uuid import UUID, uuid4
 
 router = APIRouter(prefix="/api/v1", tags=["Jobs"])
 
@@ -47,7 +44,7 @@ def create_job(
         
     ],
 ):
-    request_id = str(uuid4())
+    request_id = request.state.correlation_id
     operation = "predict_match" if body.operation == "predict_outcome" else body.operation
 
     try:
@@ -78,6 +75,7 @@ def create_job(
             ),
         )
 
+    request.state.job_id = job.public_id
     return JSONResponse(
         status_code=202,
         headers={"Location": f"/api/v1/jobs/{job.public_id}"},
@@ -90,8 +88,9 @@ def get_job(
     owner_id: Annotated[str, Depends(get_owner_id)],
 ):
     internal_id = request.app.state.repository.resolve_id(str(job_id), owner_id)
+    request.state.job_id = str(job_id)
     job = request.app.state.dispatcher.get(internal_id, owner_id=owner_id)
-    return job_payload(job, str(uuid4()))
+    return job_payload(job, request.state.correlation_id)
 
 
 @router.post("/jobs/{job_id}/cancel")
@@ -101,8 +100,9 @@ def cancel_job(
     owner_id: Annotated[str, Depends(get_owner_id)],
 ):
     internal_id = request.app.state.repository.resolve_id(str(job_id), owner_id)
+    request.state.job_id = str(job_id)
     job = request.app.state.dispatcher.cancel(internal_id, owner_id=owner_id)
-    return job_payload(job, str(uuid4()))
+    return job_payload(job, request.state.correlation_id)
 @router.get("/jobs/{job_id}/result")
 def get_job_result(
     job_id: UUID,
@@ -110,6 +110,7 @@ def get_job_result(
     owner_id: Annotated[str, Depends(get_owner_id)],
 ):
     internal_id = request.app.state.repository.resolve_id(str(job_id), owner_id)
+    request.state.job_id = str(job_id)
     dispatcher = request.app.state.dispatcher
 
     # Диспетчер проверяет владельца и состояние задачи.

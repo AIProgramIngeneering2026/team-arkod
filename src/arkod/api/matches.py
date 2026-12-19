@@ -2,13 +2,13 @@ import os
 from datetime import UTC, date
 from pathlib import Path
 from typing import Annotated, Literal
-from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ValidationError
 
 from arkod.api.auth import get_owner_id
+from arkod.api.correlation import request_correlation_id
 from arkod.api.errors import error_response
 
 from arkod.application.ports import SnapshotError
@@ -52,6 +52,7 @@ class Schedule(BaseModel):
 @router.get("/matches")
 async def list_matches(
     owner_id: Annotated[str, Depends(get_owner_id)],
+    request: Request,
     date_from: date | None = None,
     date_to: date | None = None,
     status: MatchStatus | None = None,
@@ -66,7 +67,7 @@ async def list_matches(
             content=error_response(
                 code="VALIDATION_ERROR",
                 message=message,
-                request_id=str(uuid4()),
+                request_id=request_correlation_id(request.scope),
                 details=[
                     {"field": "date_from", "message": message},
                     {"field": "date_to", "message": message},
@@ -83,7 +84,7 @@ async def list_matches(
             content=error_response(
                 code="SERVICE_UNAVAILABLE",
                 message="Расписание матчей временно недоступно.",
-                request_id=str(uuid4()),
+                request_id=request_correlation_id(request.scope),
                 details=[{"field": "service", "message": "Не удалось получить расписание из источника или кэша."}],
             ),
         )
