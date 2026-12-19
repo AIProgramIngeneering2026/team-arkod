@@ -1,6 +1,7 @@
 """Общие фикстуры для интеграционных тестов HTTP API."""
 
 import json
+import logging
 from datetime import UTC, datetime
 
 import jwt
@@ -11,6 +12,14 @@ from arkod.api.main import app
 
 
 TEST_SECRET = "integration-test-secret-32-bytes-minimum"
+
+
+@pytest.fixture
+def event_log(caplog, monkeypatch):
+    logger = logging.getLogger("arkod.events")
+    # Журнал приложения пишет в собственный обработчик stderr без propagation.
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
+    return caplog
 
 
 @pytest.fixture

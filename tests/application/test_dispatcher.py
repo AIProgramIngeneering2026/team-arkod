@@ -1,6 +1,7 @@
 
 """Проверки координации с репозиторием в памяти и заглушками зависимостей."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -300,7 +301,7 @@ def test_dispatcher_foreign_and_missing_jobs_raise_not_found(env, method):
     assert dispatcher.get(job.id, owner_id="user-a").state == State.CREATED
 
 
-def test_dispatcher_result_availability_and_repeated_cancel_are_handled(env):
+def test_dispatcher_result_availability_and_repeated_cancel_are_handled(env, event_log):
     dispatcher, *_ = env
     job = create(dispatcher)
     with pytest.raises(ResultNotReady):
@@ -310,6 +311,11 @@ def test_dispatcher_result_availability_and_repeated_cancel_are_handled(env):
     with pytest.raises(ResultUnavailable):
         dispatcher.get_result(job.id, owner_id="user-a")
     assert not dispatcher.execute(job.id)
+    [record] = event_log.records
+    event = json.loads(record.getMessage())
+    assert (event["event"], event["status"], event["job_id"]) == (
+        "job_finished", "cancelled", job.public_id,
+    )
 
 
 @pytest.mark.parametrize(
@@ -545,7 +551,7 @@ def test_dispatcher_two_instances_cannot_execute_same_job_simultaneously(env, re
     assert repository.get(job.id).job.result is None
 
 
-def test_dispatcher_recovery_fails_interrupted_running_job_without_rerun(env):
+def test_dispatcher_recovery_fails_interrupted_running_job_without_rerun(env, event_log):
     dispatcher, repository, tool, *_ = env
     job = create(dispatcher)
     with repository.transaction(job.id) as record:
@@ -555,6 +561,11 @@ def test_dispatcher_recovery_fails_interrupted_running_job_without_rerun(env):
     saved = repository.get(job.id).job
     assert saved.state == State.FAILED and saved.error_code == "WORKER_INTERRUPTED"
     assert not dispatcher.execute(job.id) and not tool.calls
+    [record] = event_log.records
+    event = json.loads(record.getMessage())
+    assert (event["event"], event["status"], event["job_id"], event["error_code"]) == (
+        "job_finished", "failed", job.public_id, "WORKER_INTERRUPTED",
+    )
 
 
 def test_dispatcher_storage_failure_is_not_reported_as_tool_failure(env):

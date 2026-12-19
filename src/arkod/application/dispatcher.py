@@ -132,11 +132,13 @@ class Dispatcher:
             self._check_owner(record, owner_id)
             if record.job.state in {State.DONE, State.FAILED}:
                 raise JobNotCancellable("Нельзя отменить завершённую задачу")
-            if record.job.state != State.CANCELLED:
-                record.job.cancel()
-                record.retry_at = None
-                record.quota_started_at = None
-            return record.job
+            if record.job.state == State.CANCELLED:
+                return record.job
+            record.job.cancel()
+            record.retry_at = None
+            record.quota_started_at = None
+        _log_job("job_finished", record)
+        return record.job
 
     def _claim(self, job_id: int, execution_id: str) -> JobRecord | None:
         with self._repository.transaction(job_id) as record:
@@ -369,9 +371,11 @@ class Dispatcher:
         count = 0
         for job_id in self._repository.running_ids():
             with self._repository.transaction(job_id) as record:
-                if record.job.state == State.RUNNING:
-                    record.job.fail(
-                        "WORKER_INTERRUPTED", "Выполнение прервано перезапуском сервера"
-                    )
-                    count += 1
+                if record.job.state != State.RUNNING:
+                    continue
+                record.job.fail(
+                    "WORKER_INTERRUPTED", "Выполнение прервано перезапуском сервера"
+                )
+            _log_job("job_finished", record)
+            count += 1
         return count
