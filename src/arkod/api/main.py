@@ -68,6 +68,19 @@ app.add_middleware(CorrelationMiddleware)
 app.include_router(jobs_router)
 app.include_router(matches_router)
 
+
+@app.get("/health/live", tags=["Health"])
+async def liveness():
+    return {"status": "alive"}
+
+
+@app.get("/health/ready", tags=["Health"], responses={503: {"description": "Storage unavailable"}})
+def readiness(request: Request):
+    if request.app.state.repository.ping():
+        return {"status": "ready"}
+    return JSONResponse(status_code=503, content={"status": "not_ready"})
+
+
 @app.exception_handler(RequestValidationError)
 async def handle_validation_error(request: Request, exc: RequestValidationError):
     errors = exc.errors()

@@ -1,0 +1,38 @@
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: arkod
+      POSTGRES_DB: arkod
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arkod_dev}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U arkod -d arkod"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://arkod@db:5432/arkod
+      PGPASSWORD: ${POSTGRES_PASSWORD:-arkod_dev}
+      ARKOD_JWT_SECRET: ${ARKOD_JWT_SECRET:-arkod-local-demo-signing-key-not-secret}
+      ARKOD_MATCH_CACHE: var/demo-matches.json
+      ARKOD_FOOTBALL_DATA_TOKEN: ${ARKOD_FOOTBALL_DATA_TOKEN:-}
+      ARKOD_FOOTBALL_DATA_BASE_URL: ${ARKOD_FOOTBALL_DATA_BASE_URL:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${ARKOD_PORT:-8080}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5).close()"]
+      interval: 5s
+      timeout: 6s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  pgdata:

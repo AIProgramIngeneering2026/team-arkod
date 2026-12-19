@@ -112,6 +112,14 @@ class SQLiteJobRepository:
         with self._lock:
             self._connection.close()
 
+    def ping(self) -> bool:
+        try:
+            with self._lock:
+                self._connection.execute("SELECT 1 FROM jobs LIMIT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
+
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:
         with self._lock:
