@@ -1,9 +1,9 @@
 """Сквозные проверки API, единого формата ошибок и идемпотентности."""
 
 import json
-import logging
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from threading import Event
 from time import monotonic, sleep
 
@@ -125,9 +125,8 @@ def test_completed_job_and_result_survive_app_restart(api_app, auth_headers, cre
 
 @pytest.mark.parametrize("final_status", ["done", "failed"])
 def test_job_correlation_in_event_log(
-    api_app, auth_headers, create_job_body, caplog, monkeypatch, final_status,
+    api_app, auth_headers, create_job_body, event_log, monkeypatch, final_status,
 ):
-    caplog.set_level(logging.INFO, logger="arkod.events")
     fake_secret = "fake-secret-that-must-not-be-logged"
     error_code = None
     if final_status == "failed":
@@ -158,6 +157,10 @@ def test_job_correlation_in_event_log(
         assert status.status_code == 200
         assert status.json()["id"] == job_id
         assert status.json()["status"] == final_status
+        if final_status == "failed":
+            assert status.json()["error"]["code"] == error_code
+            result = client.get(f"{location}/result", headers=auth_headers)
+            assert_error_response(result, 409, "RESULT_UNAVAILABLE")
         status_id = status.headers["X-Correlation-ID"]
         assert status_id != create_id
         assert create_id != fake_secret
@@ -169,11 +172,11 @@ def test_job_correlation_in_event_log(
         )
         assert_error_response(invalid, 422, "VALIDATION_ERROR")
 
-    assert fake_secret not in caplog.text
-    assert auth_headers["Authorization"].removeprefix("Bearer ") not in caplog.text
+    assert fake_secret not in event_log.text
+    assert auth_headers["Authorization"].removeprefix("Bearer ") not in event_log.text
     events = [
         json.loads(record.getMessage())
-        for record in caplog.records
+        for record in event_log.records
         if record.name == "arkod.events"
     ]
 
@@ -189,12 +192,24 @@ def test_job_correlation_in_event_log(
         assert event["job_id"] == job_id
 
     worker = [event for event in events if event["event"].startswith("job_")]
-    assert [(event["event"], event["status"]) for event in worker] == [
-        ("job_started", "running"),
-        ("job_finished", final_status),
+    assert len(worker) == 2
+    expected = [
+        ("job_started", "running", "INFO", None),
+        ("job_finished", final_status, "WARNING" if error_code else "INFO", error_code),
     ]
-    assert all(event["job_id"] == job_id and event["correlation_id"] == create_id for event in worker)
-    assert worker[-1]["error_code"] == error_code
+    for event, (name, state, level, code) in zip(worker, expected, strict=True):
+        time = datetime.fromisoformat(event["time"])
+        assert time.tzinfo == UTC
+        assert event == {
+            "time": event["time"],
+            "level": level,
+            "event": name,
+            "job_id": job_id,
+            "correlation_id": create_id,
+            "operation": create_job_body["operation"],
+            "status": state,
+            "error_code": code,
+        }
 
 
 @pytest.mark.parametrize(
