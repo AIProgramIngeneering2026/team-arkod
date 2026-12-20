@@ -92,6 +92,30 @@ def test_readiness_recovers_after_connection_failure(postgres_url, api_app, monk
         assert ready.json() == {"status": "ready"}
 
 
+def test_readiness_recovers_when_jobs_table_restored(postgres_url, api_app, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("DATABASE_URL", postgres_url)
+    with TestClient(api_app) as client:
+        assert client.get("/health/ready").status_code == 200
+
+        with psycopg.connect(postgres_url) as connection:
+            connection.execute("ALTER TABLE jobs RENAME TO jobs_unavailable")
+
+        try:
+            ready = client.get("/health/ready")
+            assert ready.status_code == 503
+            assert ready.json() == {"status": "not_ready"}
+            assert client.get("/health/live").status_code == 200
+        finally:
+            with psycopg.connect(postgres_url) as connection:
+                connection.execute("ALTER TABLE jobs_unavailable RENAME TO jobs")
+
+        ready = client.get("/health/ready")
+        assert ready.status_code == 200
+        assert ready.json() == {"status": "ready"}
+
+
 def test_migrations_repeatable(repo, postgres_url):
     repo.migrate()
     repo.migrate()
