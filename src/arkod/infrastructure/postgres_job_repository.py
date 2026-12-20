@@ -175,7 +175,7 @@ class PostgresJobRepository:
     def ping(self) -> bool:
         try:
             with self._connect() as connection:
-                connection.execute("SELECT 1").fetchone()
+                connection.execute("SELECT 1 FROM jobs LIMIT 1").fetchone()
             return True
 
         except StorageError:
