@@ -327,6 +327,126 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /jobs/{job_id}/analysis:
+    post:
+      tags: [Jobs]
+      operationId: analyzeCompletedJob
+      summary: Запросить рекомендацию для завершённого сравнения команд
+      description: |
+        Допускаются Job операции compare_teams в состояниях done и failed.
+        Авторизация и состояние проверяются до обращения к агенту. Первый
+        корректный ответ сохраняется для конкретной попытки Job.
+        Повторные и одновременные запросы возвращают сохранённое предложение.
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: Созданное или ранее сохранённое предложение.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AnalysisResponse'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AnalysisUnavailable'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '502':
+          description: INVALID_RECOMMENDATION — ответ агента не прошёл проверку.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '504':
+          description: ANALYSIS_TIMEOUT — истекло время выполнения анализа.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags: [Jobs]
+      operationId: getJobAnalysis
+      summary: Прочитать сохранённое предложение и решение
+      description: Для завершённого compare_teams без предложения поле proposal равно null. Чтение не вызывает агент.
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: Предложение и решение, если они сохранены.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AnalysisResponse'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AnalysisUnavailable'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /proposals/{proposal_id}/decision:
+    post:
+      tags: [Jobs]
+      operationId: decideProposal
+      summary: Зафиксировать решение оператора
+      description: |
+        Доступно владельцу Job, связанной с предложением. Первое решение
+        окончательно. Повтор того же выбора и точного комментария возвращает
+        сохранённое решение с первоначальным временем. При изменении выбора
+        или комментария возвращается 409 DECISION_CONFLICT. Запись решения
+        не выполняет рекомендованное действие и не изменяет исход Job.
+      parameters:
+        - name: proposal_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DecisionRequest'}
+      responses:
+        '200':
+          description: Предложение с окончательным решением.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AnalysisResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Предложение отсутствует либо недоступно текущему пользователю (NOT_FOUND).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '409':
+          description: DECISION_CONFLICT, ANALYSIS_UNAVAILABLE или RESULT_NOT_READY.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -508,6 +628,68 @@ components:
         explanation:
           type: string
           nullable: true
+    AnalysisResponse:
+      type: object
+      required: [job_id, proposal]
+      properties:
+        job_id: {type: string, format: uuid}
+        proposal:
+          $ref: '#/components/schemas/ProposalResponse'
+    ProposalResponse:
+      type: object
+      nullable: true
+      required: [id, status, created_at, recommendation, decision]
+      properties:
+        id: {type: string, format: uuid}
+        status: {type: string, enum: [pending, accepted, rejected]}
+        created_at: {type: string, format: date-time}
+        recommendation:
+          $ref: '#/components/schemas/Recommendation'
+        decision:
+          $ref: '#/components/schemas/OperatorDecision'
+    Recommendation:
+      type: object
+      additionalProperties: false
+      required: [action, reason, evidence, confidence]
+      properties:
+        action:
+          type: string
+          enum: [review_comparison, check_match_history, check_data_source]
+        reason: {type: string, minLength: 1, pattern: '\S'}
+        evidence:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Evidence'
+        confidence: {type: number, minimum: 0, maximum: 1}
+    Evidence:
+      type: object
+      additionalProperties: false
+      required: [field, value]
+      properties:
+        field:
+          type: string
+          enum: [operation, match_id, status, home_matches, away_matches, sample_size, error_code]
+        value:
+          oneOf:
+            - type: string
+            - type: integer
+    DecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [choice, comment]
+      properties:
+        choice: {type: string, enum: [accept, reject]}
+        comment: {type: string, minLength: 1, pattern: '\S'}
+    OperatorDecision:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [choice, comment, decided_at]
+      properties:
+        choice: {type: string, enum: [accept, reject]}
+        comment: {type: string, minLength: 1, pattern: '\S'}
+        decided_at: {type: string, format: date-time}
     ErrorResponse:
       type: object
       required: [error]
@@ -538,6 +720,11 @@ components:
       type: object
       additionalProperties: false
   responses:
+    AnalysisUnavailable:
+      description: RESULT_NOT_READY — Job ещё выполняется, ANALYSIS_UNAVAILABLE — операция или состояние вне сценария.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
     BadRequest:
       description: Некорректный синтаксис запроса.
       content:
