@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 
 from arkod.api.errors import error_response
 
+from arkod.api.analysis import router as analysis_router
 from arkod.api.jobs import router as jobs_router
 from arkod.api.matches import router as matches_router
 
@@ -12,6 +13,7 @@ from arkod.api.auth import Unauthorized
 from contextlib import asynccontextmanager
 
 from arkod.application.dispatcher import Dispatcher, ResultNotReady, ResultUnavailable
+from arkod.application.analysis import AnalysisError
 from arkod.application.ports import SnapshotError
 from arkod.application.registry import Registry
 from arkod.domain.tool import CompareTeams, PredictMatch
@@ -67,6 +69,7 @@ app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(CorrelationMiddleware)
 app.include_router(jobs_router)
 app.include_router(matches_router)
+app.include_router(analysis_router)
 
 
 @app.get("/health/live", tags=["Health"])
@@ -137,6 +140,8 @@ async def handle_dispatcher_error(request: Request, exc: DispatcherError):
         status, field, message = 409, "status", "Нельзя отменить завершённую задачу."
     elif isinstance(exc, StorageError):
         status, field, message = 503, "storage", "Хранилище задач временно недоступно."
+    elif isinstance(exc, AnalysisError):
+        status, field, message = exc.status_code, exc.field, exc.message
     else:
         status, field, message = 500, "request", "Внутренняя ошибка сервера."
 
