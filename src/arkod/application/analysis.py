@@ -5,7 +5,7 @@ from typing import Protocol
 from uuid import UUID, uuid4
 
 from arkod.application.dispatcher import ResultNotReady
-from arkod.application.ports import DispatcherError, JobNotFound, JobRecord, JobRepository
+from arkod.application.ports import DispatcherError, JobNotFound, JobRecord, JobRepository, StorageError
 from arkod.domain.analysis import DecisionRequest, OperatorDecision, Proposal, Recommendation
 from arkod.domain.job import Job, State
 
@@ -80,7 +80,7 @@ class AnalysisService:
         self,
         job_repository: JobRepository,
         proposal_repository: ProposalRepository,
-        analyzer: RecommendationAnalyzer,
+        analyzer: RecommendationAnalyzer | None,
     ):
         self._jobs = job_repository
         self._proposals = proposal_repository
@@ -106,6 +106,8 @@ class AnalysisService:
         if saved is not None:
             return saved
 
+        if self._analyzer is None:
+            raise StorageError("Компонент анализа недоступен")
         recommendation = self._analyzer.analyze(record.job, correlation_id=correlation_id)
         proposal = Proposal(
             id=uuid4(),
