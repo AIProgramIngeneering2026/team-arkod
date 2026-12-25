@@ -13,7 +13,8 @@ from arkod.api.auth import Unauthorized
 from contextlib import asynccontextmanager
 
 from arkod.application.dispatcher import Dispatcher, ResultNotReady, ResultUnavailable
-from arkod.application.analysis import AnalysisError
+from arkod.application.analysis import AnalysisError, AnalysisService
+from arkod.infrastructure.proposal_repository import SQLProposalRepository
 from arkod.application.ports import SnapshotError
 from arkod.application.registry import Registry
 from arkod.domain.tool import CompareTeams, PredictMatch
@@ -51,6 +52,11 @@ async def lifespan(app: FastAPI):
         dispatcher.recover()
         app.state.dispatcher = dispatcher
         app.state.repository = repository
+        proposals = (SQLProposalRepository(database_url=database_url) if database_url
+                     else SQLProposalRepository(sqlite_path=repository.database_path))
+        app.state.analysis_service = AnalysisService(
+            repository, proposals, getattr(app.state, "recommendation_analyzer", None)
+        )
 
         stop = Event()
         worker = Thread(target=dispatcher.run, args=(stop,), name="arkod-worker")
