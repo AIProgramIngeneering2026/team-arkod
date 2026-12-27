@@ -1,5 +1,6 @@
 """Проверки HTTP-контракта с подменяемыми портами анализа и хранения."""
 
+import json
 from datetime import UTC, datetime
 from unittest.mock import Mock
 from uuid import uuid4
@@ -12,6 +13,7 @@ from arkod.application.analysis import (
     RecommendationAnalyzer,
 )
 from arkod.domain.analysis import Recommendation
+from arkod.infrastructure.mock_recommendation import MockRecommendationTool
 from tests.conftest import TEST_SECRET
 from tests.test_api_integration import assert_error_response, wait_for_completed_job
 
@@ -89,6 +91,26 @@ def test_analysis_http_contract(api_client, completed_job, auth_headers, analysi
     assert api_client.get(f"{completed_job}/result", headers=auth_headers).json() == original
 
 
+def test_cannot_accept_stored_proposal_with_wrong_fact(
+    api_client, completed_job, auth_headers, analysis_ports,
+):
+    proposals, _ = analysis_ports
+    response = api_client.post(completed_job + "/analysis", headers=auth_headers)
+    assert response.status_code == 200
+    saved = proposals.save_or_get.call_args.args[0]
+    invalid = Recommendation.model_validate({
+        **saved.recommendation.model_dump(),
+        "evidence": [{"field": "match_id", "value": 999}],
+    })
+    proposals.get_by_id.return_value = saved.model_copy(update={"recommendation": invalid})
+    response = api_client.post(
+        f"/api/v1/proposals/{saved.id}/decision", headers=auth_headers,
+        json={"choice": "accept", "comment": "Проверено"},
+    )
+    assert_error_response(response, 502, "INVALID_RECOMMENDATION")
+    proposals.record_decision.assert_not_called()
+
+
 def test_analysis_owner_is_checked_before_analyzer_and_decision(
     api_client, completed_job, auth_headers, analysis_ports,
 ):
@@ -139,3 +161,64 @@ def test_analysis_error_contract(api_client, completed_job, auth_headers, analys
     assert_error_response(response, status, error.code)
     assert "Внутренние детали" not in response.text
     proposals.save_or_get.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "code", "reason"), [
+    (502, "INVALID_RECOMMENDATION", "evidence_mismatch"),
+    (504, "ANALYSIS_TIMEOUT", "timeout"),
+])
+def test_mock_recovery_and_decision(
+    api_client, completed_job, auth_headers, event_log, monkeypatch, status, code, reason,
+):
+    path = completed_job + "/analysis"
+    original = api_client.get(completed_job + "/result", headers=auth_headers).json()
+    private = "private-document-content"
+    fake_id = uuid4()
+
+    def broken_tool(self, context):
+        if status == 504:
+            raise TimeoutError(private)
+        return {
+            "action": "review_comparison", "reason": private, "confidence": 0.8,
+            "evidence": [{"field": "sample_size", "value": 999}],
+        }
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MockRecommendationTool, "run", broken_tool)
+        failed = api_client.post(path, headers=auth_headers)
+    assert_error_response(failed, status, code)
+    assert private not in failed.text
+    assert api_client.get(path, headers=auth_headers).json()["proposal"] is None
+    assert api_client.get(completed_job + "/result", headers=auth_headers).json() == original
+    decision = {"choice": "accept", "comment": private}
+    missing = api_client.post(
+        f"/api/v1/proposals/{fake_id}/decision", headers=auth_headers, json=decision,
+    )
+    assert_error_response(missing, 404, "NOT_FOUND")
+
+    analyzed = api_client.post(path, headers=auth_headers)
+    assert analyzed.status_code == 200
+    proposal = analyzed.json()["proposal"]
+    assert proposal["status"] == "pending"
+    assert proposal["recommendation"]["evidence"] == [{"field": "sample_size", "value": 10}]
+    decided = api_client.post(
+        f"/api/v1/proposals/{proposal['id']}/decision", headers=auth_headers, json=decision,
+    )
+    assert decided.json()["proposal"]["status"] == "accepted"
+    assert api_client.get(completed_job + "/result", headers=auth_headers).json() == original
+
+    events = [json.loads(r.getMessage()) for r in event_log.records if r.name == "arkod.events"]
+    for secret in (private, auth_headers["Authorization"].split()[1], TEST_SECRET,
+                   "analysis-contract-key"):
+        assert secret not in json.dumps(events)
+    audit = {e["event"]: e for e in events}
+    assert audit["analysis_failed"]["reason"] == reason
+    assert audit["analysis_failed"]["code"] == code
+    assert audit["analysis_failed"]["proposal_id"] is None
+    assert analyzed.headers["X-Correlation-ID"] != decided.headers["X-Correlation-ID"]
+    for name, response in (("analysis_failed", failed), ("analysis_requested", analyzed),
+                           ("operator_decision", decided)):
+        assert audit[name]["correlation_id"] == response.headers["X-Correlation-ID"]
+        assert audit[name]["job_id"] == original["job_id"]
+        if response.status_code == 200:
+            assert audit[name]["proposal_id"] == proposal["id"]

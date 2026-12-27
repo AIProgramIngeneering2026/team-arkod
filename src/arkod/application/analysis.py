@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from arkod.application.dispatcher import ResultNotReady
 from arkod.application.ports import DispatcherError, JobNotFound, JobRecord, JobRepository, StorageError
-from arkod.domain.analysis import DecisionRequest, OperatorDecision, Proposal, Recommendation
+from arkod.domain.analysis import DecisionRequest, OperatorDecision, Proposal, Recommendation, RecommendationContext
 from arkod.domain.job import Job, State
 
 
@@ -43,6 +43,12 @@ class InvalidRecommendation(AnalysisError):
     field = "recommendation"
     message = "Ответ агента не прошёл проверку."
 
+    def __init__(self, reason: str = "invalid_schema"):
+        super().__init__(self.message)
+        # В журнал попадают только известные коды, без текста ответа или исключения.
+        allowed = ("invalid_context", "evidence_mismatch", "tool_error")
+        self.reason = reason if reason in allowed else "invalid_schema"
+
 
 class AnalysisTimeout(AnalysisError):
     code = "ANALYSIS_TIMEOUT"
@@ -69,6 +75,35 @@ class ProposalRepository(Protocol):
     def record_decision(self, proposal_id: UUID, decision: OperatorDecision) -> Proposal:
         """Первое решение окончательно. Точный повтор возвращает исходную запись."""
         ...
+
+
+def recommendation_context(job: Job) -> RecommendationContext:
+    match_id = job.params.get("match_id")
+    if type(match_id) is not int:
+        raise InvalidRecommendation("invalid_context")
+    context: RecommendationContext = {
+        "operation": "compare_teams", "match_id": match_id, "status": job.state.value,
+    }
+    if job.state == State.FAILED:
+        if isinstance(job.error_code, str) and job.error_code:
+            context["error_code"] = job.error_code
+    elif job.result is not None:
+        data = job.result.data or {}
+        for side in ("home", "away"):
+            team = data.get(side)
+            if isinstance(team, dict) and type(team.get("matches")) is int:
+                context[f"{side}_matches"] = team["matches"]
+        ids = job.result.meta.get("used_match_ids")
+        if isinstance(ids, list):
+            context["sample_size"] = len(ids)
+    return context
+
+
+def check_evidence(recommendation: Recommendation, context: RecommendationContext) -> None:
+    for fact in recommendation.evidence:
+        expected = context.get(fact.field)
+        if type(expected) is not type(fact.value) or expected != fact.value:
+            raise InvalidRecommendation("evidence_mismatch")
 
 
 def _attempt_id(record: JobRecord) -> str:
@@ -134,6 +169,9 @@ class AnalysisService:
             raise ProposalNotFound() from exc
         if proposal.attempt_id != _attempt_id(record):
             raise AnalysisUnavailable()
+
+        if decision.choice == "accept":
+            check_evidence(proposal.recommendation, recommendation_context(record.job))
 
         saved = self._proposals.record_decision(
             proposal_id,

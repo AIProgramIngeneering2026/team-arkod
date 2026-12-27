@@ -14,6 +14,8 @@ from contextlib import asynccontextmanager
 
 from arkod.application.dispatcher import Dispatcher, ResultNotReady, ResultUnavailable
 from arkod.application.analysis import AnalysisError, AnalysisService
+from arkod.application.recommendation import ToolAnalyzer
+from arkod.infrastructure.mock_recommendation import MockRecommendationTool
 from arkod.infrastructure.proposal_repository import SQLProposalRepository
 from arkod.application.ports import SnapshotError
 from arkod.application.registry import Registry
@@ -55,7 +57,8 @@ async def lifespan(app: FastAPI):
         proposals = (SQLProposalRepository(database_url=database_url) if database_url
                      else SQLProposalRepository(sqlite_path=repository.database_path))
         app.state.analysis_service = AnalysisService(
-            repository, proposals, getattr(app.state, "recommendation_analyzer", None)
+            repository, proposals,
+            getattr(app.state, "recommendation_analyzer", ToolAnalyzer(MockRecommendationTool())),
         )
 
         stop = Event()
