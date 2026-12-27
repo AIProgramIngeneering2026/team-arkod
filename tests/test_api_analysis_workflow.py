@@ -11,7 +11,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from arkod.application import analysis
-from arkod.application.recommendation_analyzer import ToolRecommendationAnalyzer
 from arkod.domain.analysis import RecommendationTool
 from arkod.domain.tool import CompareTeams
 from arkod.infrastructure.match_cache import CachedMatchData
@@ -51,11 +50,11 @@ def recommendation_tool():
 def workflow_client(api_app, auth_headers, recommendation_tool, monkeypatch, request):
     if getattr(request, "param", "sqlite") == "postgres":
         monkeypatch.setenv("DATABASE_URL", request.getfixturevalue("postgres_url"))
-    monkeypatch.setattr(
-        api_app.state, "recommendation_analyzer",
-        ToolRecommendationAnalyzer(recommendation_tool, timeout=10), raising=False,
-    )
     with TestClient(api_app, headers=auth_headers) as client:
+        analyzer = api_app.state.analysis_service._analyzer
+        assert analyzer is not None
+        monkeypatch.setattr(analyzer, "_tool", recommendation_tool)
+        monkeypatch.setattr(analyzer, "_timeout", 10)
         yield client
 
 
@@ -356,7 +355,7 @@ def test_agent_timeout_can_be_retried(workflow_client, finished_job, recommendat
             finished.set()
 
     recommendation_tool.run.side_effect = slow_reply
-    analyzer = workflow_client.app.state.recommendation_analyzer
+    analyzer = workflow_client.app.state.analysis_service._analyzer
     with monkeypatch.context() as timeout:
         timeout.setattr(analyzer, "_timeout", 0.1)
         try:
