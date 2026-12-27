@@ -21,7 +21,7 @@ def test_migrations_apply_to_empty_database_and_are_repeatable(tmp_path):
                 "SELECT version FROM schema_migrations ORDER BY version"
             ).fetchall()
         ]
-        assert versions == [1, 2]
+        assert versions == [1, 2, 3]
 
         tables = {
             row[0]

@@ -176,12 +176,12 @@ def test_migration_is_applied_once(tmp_path):
     repo = SQLiteJobRepository(db, migration)
     repo.migrate()
     versions = repo._connection.execute("SELECT version FROM schema_migrations").fetchall()
-    assert [row[0] for row in versions] == [1, 2]
+    assert [row[0] for row in versions] == [1, 2, 3]
     repo.close()
 
 
 def test_migration_keeps_write_lock_until_script_runs(repository, monkeypatch):
-    migration = repository.migrations_dir / "0003_add_example.sql"
+    migration = repository.migrations_dir / "0004_add_example.sql"
     migration.write_text("CREATE TABLE example (id INTEGER);", encoding="utf-8")
 
     connection = repository._connection
@@ -199,11 +199,11 @@ def test_migration_keeps_write_lock_until_script_runs(repository, monkeypatch):
 
         wrapped.executescript.assert_called_once()
         versions = other.execute("SELECT version FROM schema_migrations ORDER BY version")
-        assert versions.fetchall() == [(1,), (2,), (3,)]
+        assert versions.fetchall() == [(1,), (2,), (3,), (4,)]
 
 
 def test_failed_migration_can_be_retried(repository):
-    migration = repository.migrations_dir / "0003_add_example.sql"
+    migration = repository.migrations_dir / "0004_add_example.sql"
     migration.write_text(
         "CREATE TABLE example (id INTEGER); INSERT INTO missing VALUES (1);",
         encoding="utf-8",
@@ -216,7 +216,7 @@ def test_failed_migration_can_be_retried(repository):
     versions = repository._connection.execute(
         "SELECT version FROM schema_migrations ORDER BY version"
     ).fetchall()
-    assert [row[0] for row in versions] == [1, 2,3]
+    assert [row[0] for row in versions] == [1, 2, 3, 4]
 
 
 def test_two_repositories_can_open_a_new_database(tmp_path):

@@ -125,7 +125,7 @@ def test_migrations_repeatable(repo, postgres_url):
             "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()
 
-    assert versions == [(1,), (2,)]
+    assert versions == [(1,), (2,), (3,)]
 
 
 def test_create_and_get(repo):
