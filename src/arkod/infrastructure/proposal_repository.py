@@ -5,6 +5,7 @@ from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
+from pydantic import ValidationError
 
 from arkod.application.analysis import DecisionConflict, ProposalNotFound
 from arkod.application.ports import StorageError
@@ -40,13 +41,16 @@ class SQLProposalRepository:
     def _proposal(row):
         if row is None:
             return None
-        return Proposal(
-            id=row["id"], job_id=row["job_id"], attempt_id=row["attempt_id"],
-            created_at=row["created_at"],
-            recommendation=Recommendation.model_validate_json(row["recommendation"]),
-            decision=OperatorDecision(choice=row["choice"], comment=row["comment"],
-                                      decided_at=row["decided_at"]) if row["choice"] else None,
-        )
+        try:
+            return Proposal(
+                id=row["id"], job_id=row["job_id"], attempt_id=row["attempt_id"],
+                created_at=row["created_at"],
+                recommendation=Recommendation.model_validate_json(row["recommendation"]),
+                decision=OperatorDecision(choice=row["choice"], comment=row["comment"],
+                                          decided_at=row["decided_at"]) if row["choice"] else None,
+            )
+        except ValidationError as exc:
+            raise StorageError("Invalid stored proposal") from exc
 
     def get_for_attempt(self, job_id: int, attempt_id: str) -> Proposal | None:
         with self._connection() as db:
