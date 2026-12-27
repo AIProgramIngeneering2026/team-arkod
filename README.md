@@ -135,6 +135,46 @@ Coverage.py измеряет покрытие строк и ветвей в `src
 описаны в [docs/p8-plan.md](docs/p8-plan.md) и
 [docs/p8-contract.md](docs/p8-contract.md).
 
+### Демонстрация анализа с mock (#81)
+
+Из чистого клона версии с #81 выполните в корне проекта (Python 3.14 и uv)
+
+```sh
+uv sync --locked
+uv run --locked pytest -q -s tests/test_api_analysis_contract.py -k mock_recovery
+```
+
+Тест запускает API через TestClient с временной SQLite и локальной историей
+матчей. Внешние ключи и Docker не нужны. В двух сценариях первый запрос
+анализа получает 502 `INVALID_RECOMMENDATION` или 504 `ANALYSIS_TIMEOUT`.
+Лимит ожидания Tool составляет 3 секунды. В тесте Tool имитирует таймаут
+сразу. После ошибки `GET /api/v1/jobs/{job_id}/result` возвращает исходный
+результат, а `GET /api/v1/jobs/{job_id}/analysis` — `proposal: null`.
+Подтвердить нечего. После устранения сбоя повторите
+`POST /api/v1/jobs/{job_id}/analysis` без тела для той же Job.
+
+В запущенном через Compose API mock включён по умолчанию. В Swagger UI
+для завершённой демонстрационной Job из инструкции выше запросите анализ.
+Скопируйте `proposal.id` из ответа со статусом `pending` и выполните
+`POST /api/v1/proposals/{proposal_id}/decision` с телом
+`{"choice":"accept","comment":"Проверил выборку"}`. Ожидается `accepted`.
+Журнал приложения доступен через `docker compose logs app`.
+
+Фрагмент журнала теста без времени и уровня. Сначала Tool указал 999 матчей
+вместо 10, поэтому проверка факта завершилась отказом `evidence_mismatch`.
+При повторе и решении совпадают UUID задания и предложения, у каждого
+HTTP-запроса свой `correlation_id`.
+
+```jsonl
+{"event":"analysis_failed","correlation_id":"92e33648-b6ae-4b65-8db5-5d6a3546c397","job_id":"317086ff-39a9-4810-adf3-3b0be319c433","proposal_id":null,"code":"INVALID_RECOMMENDATION","reason":"evidence_mismatch"}
+{"event":"analysis_requested","correlation_id":"39c0e922-5bdf-41ba-9886-633d21972e08","job_id":"317086ff-39a9-4810-adf3-3b0be319c433","proposal_id":"4e11d036-1bd8-419f-b0b8-3490bb2609e8","code":"OK"}
+{"event":"operator_decision","correlation_id":"7bd4c64c-c19e-4c58-a90a-3ad695add22f","job_id":"317086ff-39a9-4810-adf3-3b0be319c433","proposal_id":"4e11d036-1bd8-419f-b0b8-3490bb2609e8","choice":"accept"}
+```
+
+В эти события не записываются заголовки, контекст, документы, ответ Tool
+и комментарий оператора. Команда полного прогона Coverage выше включает
+тесты mock. Для тестов PostgreSQL задайте `TEST_DATABASE_URL` тестовой БД.
+
 ### Связь HTTP-запросов и фоновых задач
 
 При ручной проверке запустите API с журналом приложения:
